@@ -272,6 +272,7 @@ fn handle_command(
     event_tx: &crossbeam_channel::Sender<AudioEvent>,
     is_playing: &mut bool,
     current_generation: &mut u32,
+    pending_flush: &mut Option<(std::time::Instant, u64)>,
 ) -> bool {
     match cmd {
         AudioCommand::Load {
@@ -284,8 +285,25 @@ fn handle_command(
             // Clear track_ended as soon as Load is handled
             status.set_generation_and_track_ended(generation, false);
 
+            {
+                let shared = engine.shared();
+                tracing::debug!(
+                    generation,
+                    frames_written = engine.frames_written(),
+                    frames_consumed = shared.frames_consumed.load(Ordering::Relaxed),
+                    discard_target = shared.discard_target.load(Ordering::Relaxed),
+                    buffered_frames = engine.buffered_frames(),
+                    device_rate = engine.sink_sample_rate(),
+                    paused = shared.paused.load(Ordering::Relaxed),
+                    "AudioThread Load: pre-load state"
+                );
+            }
+
             match engine.load_file(&path) {
                 Ok(metadata) => {
+                    let target = engine.shared().discard_target.load(Ordering::Acquire);
+                    *pending_flush = Some((std::time::Instant::now(), target));
+
                     if start > Duration::ZERO {
                         let _ = engine.seek(start);
                     }
@@ -351,6 +369,7 @@ fn run_audio_thread_loop(
 ) {
     let mut is_playing = false;
     let mut current_generation = 0_u32;
+    let mut pending_flush: Option<(std::time::Instant, u64)> = None;
 
     loop {
         // Wakeup strategy:
@@ -373,6 +392,7 @@ fn run_audio_thread_loop(
                     &event_tx,
                     &mut is_playing,
                     &mut current_generation,
+                    &mut pending_flush,
                 ) {
                     break;
                 }
@@ -385,6 +405,7 @@ fn run_audio_thread_loop(
                         &event_tx,
                         &mut is_playing,
                         &mut current_generation,
+                        &mut pending_flush,
                     ) {
                         return;
                     }
@@ -395,6 +416,19 @@ fn run_audio_thread_loop(
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 break;
+            }
+        }
+
+        if let Some((flush_time, target)) = pending_flush {
+            let consumed = status.shared().frames_consumed.load(Ordering::Acquire);
+            if consumed >= target {
+                tracing::debug!(
+                    elapsed_ms = flush_time.elapsed().as_secs_f64() * 1000.0,
+                    discard_target = target,
+                    frames_consumed = consumed,
+                    "AudioThread flush discard finished"
+                );
+                pending_flush = None;
             }
         }
 

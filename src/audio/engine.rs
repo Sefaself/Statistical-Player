@@ -541,6 +541,12 @@ impl AudioEngine {
         let capacity = ring_buffer_capacity(self.sink.sample_rate());
         self.producer.slots() >= capacity / 2
     }
+
+    /// Returns the approximate number of stereo frames currently buffered in the ring buffer.
+    pub fn buffered_frames(&self) -> usize {
+        let capacity = ring_buffer_capacity(self.sink.sample_rate());
+        capacity.saturating_sub(self.producer.slots()) / 2
+    }
 }
 
 /// Helper wrapper so Arc<NullSink> can be boxed as dyn AudioSink.
