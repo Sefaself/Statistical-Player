@@ -88,6 +88,7 @@ pub fn configure_theming(ctx: &egui::Context, setting: ThemeSetting) {
         // Spacing: 4px grid
         style.spacing.item_spacing = egui::vec2(8.0, 4.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.interaction.selectable_labels = false;
     });
 
     apply_theme_preference(ctx, setting);

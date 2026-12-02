@@ -6,6 +6,7 @@ use egui::{Align, Layout, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::core::TrackItem;
+use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -90,7 +91,7 @@ pub fn show_queue_table(
 
                 row.col(|ui| {
                     if is_playing {
-                        ui.label(RichText::new("▶").color(tokens.accent).strong());
+                        ui.label(icons::icon_text(icons::PLAY, 14.0, tokens.accent));
                     }
                 });
                 row.col(|ui| {

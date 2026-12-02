@@ -3,11 +3,12 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align, Layout, Rect, RichText, Slider, Ui, UiBuilder, Vec2, pos2};
+use egui::{Align, Color32, Layout, Rect, RichText, Slider, Ui, UiBuilder, Vec2, pos2};
 
 use crate::core::{
     PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, TrackItem,
 };
+use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 
 /// UI-local transient state for the control bar (seek drag preview & mute memory).
@@ -93,8 +94,16 @@ pub fn show_control_bar(
         .1;
 
     let gap = 8.0_f32;
-    let center_w = 440.0_f32;
-    let right_w = 200.0_f32;
+    let center_w = 246.0_f32;
+    let right_w = 205.0_f32;
+    let control_size = Vec2::new(30.0, 28.0);
+    let icon_size = 16.0_f32;
+
+    let slider_rail_bg = if ui.visuals().dark_mode {
+        Color32::from_rgb(0x3c, 0x3c, 0x3c)
+    } else {
+        Color32::from_rgb(0xd0, 0xd4, 0xdc)
+    };
 
     // Keep transport buttons horizontally centered unless window is too narrow for center + right
     let max_center_x = (avail_rect.right() - right_w - gap - center_w * 0.5)
@@ -166,53 +175,114 @@ pub fn show_control_bar(
         }
     }
 
-    // 2. Center cell: Transport buttons (fixed position, centered)
+    // 2. Center cell: Transport buttons (fixed position, centered, uniform height)
+    // Order: Stop, Restart, Previous, Play/Pause, Next, Randomize, Repeat
     {
         let mut center_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(center_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        center_ui.spacing_mut().item_spacing.x = 4.0;
-        center_ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+        center_ui.spacing_mut().item_spacing.x = 6.0;
+        center_ui.spacing_mut().button_padding = Vec2::ZERO;
 
-        if center_ui.button("Restart").clicked() {
-            let _ = player.send(PlayerCommand::Restart);
-        }
-        if center_ui.button("Previous").clicked() {
-            let _ = player.send(PlayerCommand::Previous);
-        }
-        if center_ui.button("Stop").clicked() {
+        if icons::icon_button(
+            &mut center_ui,
+            icons::STOP,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            "Stop",
+        )
+        .clicked()
+        {
             let _ = player.send(PlayerCommand::Stop);
         }
 
-        let play_pause_label = if snapshot.state == PlaybackState::Playing {
-            "Pause"
+        if icons::icon_button(
+            &mut center_ui,
+            icons::RESTART,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            "Restart track",
+        )
+        .clicked()
+        {
+            let _ = player.send(PlayerCommand::Restart);
+        }
+
+        if icons::icon_button(
+            &mut center_ui,
+            icons::PREVIOUS,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            "Previous track",
+        )
+        .clicked()
+        {
+            let _ = player.send(PlayerCommand::Previous);
+        }
+
+        let (play_icon, play_tooltip) = if snapshot.state == PlaybackState::Playing {
+            (icons::PAUSE, "Pause")
         } else {
-            "Play"
+            (icons::PLAY, "Play")
         };
-        if center_ui
-            .add_sized([50.0, 24.0], egui::Button::new(play_pause_label))
-            .clicked()
+        if icons::icon_button(
+            &mut center_ui,
+            play_icon,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            play_tooltip,
+        )
+        .clicked()
         {
             let _ = player.send(PlayerCommand::TogglePlayPause);
         }
 
-        if center_ui.button("Next").clicked() {
+        if icons::icon_button(
+            &mut center_ui,
+            icons::NEXT,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            "Next track",
+        )
+        .clicked()
+        {
             let _ = player.send(PlayerCommand::Next);
         }
-        if center_ui.button("Randomize").clicked() {
+
+        if icons::icon_button(
+            &mut center_ui,
+            icons::SHUFFLE,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            "Randomize upcoming queue",
+        )
+        .clicked()
+        {
             let _ = player.send(PlayerCommand::RandomizeQueue);
         }
 
-        let repeat_label = match snapshot.repeat_mode {
-            RepeatMode::Off => "Repeat: Off",
-            RepeatMode::Queue => "Repeat: Queue",
-            RepeatMode::Track => "Repeat: Track",
+        let (repeat_icon, repeat_color, repeat_tooltip) = match snapshot.repeat_mode {
+            RepeatMode::Off => (icons::REPEAT, tokens.secondary_text, "Repeat: Off"),
+            RepeatMode::Queue => (icons::REPEAT, tokens.accent, "Repeat: Queue"),
+            RepeatMode::Track => (icons::REPEAT_ONCE, tokens.accent, "Repeat: Track"),
         };
-        if center_ui
-            .add_sized([94.0, 24.0], egui::Button::new(repeat_label))
-            .clicked()
+        if icons::icon_button(
+            &mut center_ui,
+            repeat_icon,
+            control_size,
+            icon_size,
+            repeat_color,
+            repeat_tooltip,
+        )
+        .clicked()
         {
             let _ = player.send(PlayerCommand::SetRepeat(snapshot.repeat_mode.cycle()));
         }
@@ -227,6 +297,8 @@ pub fn show_control_bar(
         );
         right_ui.set_clip_rect(right_rect);
         right_ui.spacing_mut().item_spacing.x = 6.0;
+        right_ui.spacing_mut().button_padding = Vec2::ZERO;
+        right_ui.spacing_mut().interact_size.y = control_size.y;
 
         let pos_str = format_time(Duration::from_secs_f64(current_pos_secs.max(0.0)));
         let dur_str = format_time(snapshot.duration);
@@ -238,29 +310,37 @@ pub fn show_control_bar(
         );
 
         let mut vol = if state.muted { 0.0 } else { snapshot.volume };
-        right_ui.spacing_mut().slider_width = 68.0;
-        let vol_resp = right_ui.add(
-            Slider::new(&mut vol, 0.0..=1.0)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if vol_resp.changed() {
-            state.muted = vol <= 0.0001;
-            if !state.muted {
-                state.pre_mute_volume = vol;
+        right_ui.scope(|ui| {
+            ui.visuals_mut().widgets.inactive.bg_fill = slider_rail_bg;
+            ui.spacing_mut().slider_width = 68.0;
+            let vol_resp = ui.add(
+                Slider::new(&mut vol, 0.0..=1.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if vol_resp.changed() {
+                state.muted = vol <= 0.0001;
+                if !state.muted {
+                    state.pre_mute_volume = vol;
+                }
+                let _ = player.send(PlayerCommand::SetVolume(vol));
             }
-            let _ = player.send(PlayerCommand::SetVolume(vol));
-        }
+        });
 
-        let mute_icon = if state.muted || snapshot.volume <= 0.0001 {
-            "🔇"
+        let (mute_icon, mute_color, mute_tip) = if state.muted || snapshot.volume <= 0.0001 {
+            (icons::VOLUME_MUTED, tokens.secondary_text, "Unmute")
         } else {
-            "🔊"
+            (icons::VOLUME_HIGH, tokens.primary_text, "Mute")
         };
-        if right_ui
-            .add_sized([26.0, 22.0], egui::Button::new(mute_icon))
-            .on_hover_text("Toggle mute")
-            .clicked()
+        if icons::icon_button(
+            &mut right_ui,
+            mute_icon,
+            Vec2::new(28.0, control_size.y),
+            icon_size,
+            mute_color,
+            mute_tip,
+        )
+        .clicked()
         {
             if state.muted || snapshot.volume <= 0.0001 {
                 state.muted = false;
@@ -289,6 +369,7 @@ pub fn show_control_bar(
     };
 
     ui.add_enabled_ui(can_seek, |ui| {
+        ui.visuals_mut().widgets.inactive.bg_fill = slider_rail_bg;
         ui.spacing_mut().slider_width = ui.available_width();
         let seek_resp = ui.add(
             Slider::new(&mut slider_val, 0.0..=max_secs)

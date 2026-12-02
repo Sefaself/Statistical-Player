@@ -3,6 +3,7 @@
 pub mod app;
 pub mod control_bar;
 pub mod fonts;
+pub mod icons;
 pub mod queue_table;
 pub mod theme;
 
