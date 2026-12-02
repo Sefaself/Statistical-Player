@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// Real-time safe state shared between player core and audio callback.
 #[derive(Debug)]
 pub struct CallbackShared {
-    /// Total sample frames consumed monotonically by the audio sink.
+    /// Total sample frames consumed monotonically by the audio sink from the ring buffer.
     pub frames_consumed: AtomicU64,
+    /// Silence frames rendered during hardware drain tail after `end_of_audio_frame`.
+    pub drain_frames_consumed: AtomicU64,
     /// Discard target frame for lock-free flush on seek/track change.
     pub discard_target: AtomicU64,
     /// Audio end frame: frames consumed beyond this represent device drain silence.
@@ -37,6 +39,7 @@ impl Default for CallbackShared {
     fn default() -> Self {
         Self {
             frames_consumed: AtomicU64::new(0),
+            drain_frames_consumed: AtomicU64::new(0),
             discard_target: AtomicU64::new(0),
             end_of_audio_frame: AtomicU64::new(u64::MAX),
             volume_target_bits: AtomicU32::new(1.0_f32.to_bits()),
@@ -241,7 +244,9 @@ pub fn render_callback_f32(
     let mut block_peak_l = 0.0_f32;
     let mut block_peak_r = 0.0_f32;
     let mut frames_rendered = 0_u64;
+    let mut drain_frames_rendered = 0_u64;
     let initial_consumed = shared.frames_consumed.load(Ordering::Relaxed);
+    let initial_drain = shared.drain_frames_consumed.load(Ordering::Relaxed);
     let end_of_audio = shared.end_of_audio_frame.load(Ordering::Relaxed);
 
     for i in 0..frames {
@@ -275,11 +280,12 @@ pub fn render_callback_f32(
             // Buffer empty: silence
             data[i * 2] = 0.0;
             data[i * 2 + 1] = 0.0;
-            let current_frame = initial_consumed + frames_rendered;
+            let current_frame =
+                initial_consumed + initial_drain + frames_rendered + drain_frames_rendered;
             if current_frame < end_of_audio {
                 shared.underruns.fetch_add(1, Ordering::Relaxed);
             } else {
-                frames_rendered += 1;
+                drain_frames_rendered += 1;
             }
         }
     }
@@ -293,6 +299,11 @@ pub fn render_callback_f32(
     shared
         .frames_consumed
         .fetch_add(frames_rendered, Ordering::Relaxed);
+    if drain_frames_rendered > 0 {
+        shared
+            .drain_frames_consumed
+            .fetch_add(drain_frames_rendered, Ordering::Relaxed);
+    }
 }
 
 /// Real-time audio render callback for `i16` buffers.
@@ -316,7 +327,9 @@ pub fn render_callback_i16(
     let mut block_peak_l = 0.0_f32;
     let mut block_peak_r = 0.0_f32;
     let mut frames_rendered = 0_u64;
+    let mut drain_frames_rendered = 0_u64;
     let initial_consumed = shared.frames_consumed.load(Ordering::Relaxed);
+    let initial_drain = shared.drain_frames_consumed.load(Ordering::Relaxed);
     let end_of_audio = shared.end_of_audio_frame.load(Ordering::Relaxed);
 
     for i in 0..frames {
@@ -348,11 +361,12 @@ pub fn render_callback_i16(
         } else {
             data[i * 2] = 0;
             data[i * 2 + 1] = 0;
-            let current_frame = initial_consumed + frames_rendered;
+            let current_frame =
+                initial_consumed + initial_drain + frames_rendered + drain_frames_rendered;
             if current_frame < end_of_audio {
                 shared.underruns.fetch_add(1, Ordering::Relaxed);
             } else {
-                frames_rendered += 1;
+                drain_frames_rendered += 1;
             }
         }
     }
@@ -366,6 +380,11 @@ pub fn render_callback_i16(
     shared
         .frames_consumed
         .fetch_add(frames_rendered, Ordering::Relaxed);
+    if drain_frames_rendered > 0 {
+        shared
+            .drain_frames_consumed
+            .fetch_add(drain_frames_rendered, Ordering::Relaxed);
+    }
 }
 
 /// Real-time audio render callback for `i32` buffers.
@@ -389,7 +408,9 @@ pub fn render_callback_i32(
     let mut block_peak_l = 0.0_f32;
     let mut block_peak_r = 0.0_f32;
     let mut frames_rendered = 0_u64;
+    let mut drain_frames_rendered = 0_u64;
     let initial_consumed = shared.frames_consumed.load(Ordering::Relaxed);
+    let initial_drain = shared.drain_frames_consumed.load(Ordering::Relaxed);
     let end_of_audio = shared.end_of_audio_frame.load(Ordering::Relaxed);
 
     for i in 0..frames {
@@ -421,11 +442,12 @@ pub fn render_callback_i32(
         } else {
             data[i * 2] = 0;
             data[i * 2 + 1] = 0;
-            let current_frame = initial_consumed + frames_rendered;
+            let current_frame =
+                initial_consumed + initial_drain + frames_rendered + drain_frames_rendered;
             if current_frame < end_of_audio {
                 shared.underruns.fetch_add(1, Ordering::Relaxed);
             } else {
-                frames_rendered += 1;
+                drain_frames_rendered += 1;
             }
         }
     }
@@ -439,6 +461,11 @@ pub fn render_callback_i32(
     shared
         .frames_consumed
         .fetch_add(frames_rendered, Ordering::Relaxed);
+    if drain_frames_rendered > 0 {
+        shared
+            .drain_frames_consumed
+            .fetch_add(drain_frames_rendered, Ordering::Relaxed);
+    }
 }
 
 /// Null audio sink for tests and headless CI environments.
@@ -473,9 +500,11 @@ impl NullSink {
         drain_discard(consumer, &self.shared);
 
         let mut consumed = 0;
+        let mut drained = 0;
         let mut block_peak_l = 0.0_f32;
         let mut block_peak_r = 0.0_f32;
         let initial_consumed = self.shared.frames_consumed.load(Ordering::Relaxed);
+        let initial_drain = self.shared.drain_frames_consumed.load(Ordering::Relaxed);
         let end_of_audio = self.shared.end_of_audio_frame.load(Ordering::Relaxed);
 
         for _ in 0..frames {
@@ -486,12 +515,12 @@ impl NullSink {
                 block_peak_r = block_peak_r.max(r.abs());
                 consumed += 1;
             } else {
-                let current_frame = initial_consumed + consumed as u64;
+                let current_frame = initial_consumed + initial_drain + (consumed + drained) as u64;
                 if current_frame < end_of_audio {
                     self.shared.underruns.fetch_add(1, Ordering::Relaxed);
                     break;
                 } else {
-                    consumed += 1;
+                    drained += 1;
                 }
             }
         }
@@ -505,6 +534,11 @@ impl NullSink {
         self.shared
             .frames_consumed
             .fetch_add(consumed as u64, Ordering::Relaxed);
+        if drained > 0 {
+            self.shared
+                .drain_frames_consumed
+                .fetch_add(drained as u64, Ordering::Relaxed);
+        }
         consumed
     }
 

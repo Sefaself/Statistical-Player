@@ -147,3 +147,86 @@ fn test_engine_resampling_output_frame_counts() {
         );
     }
 }
+
+fn write_wav_pcm16(
+    path: &std::path::Path,
+    sample_rate: u32,
+    duration_secs: f32,
+    freq_hz: f32,
+    amp: f32,
+) {
+    let total_frames = (sample_rate as f32 * duration_secs) as usize;
+    let data_bytes = (total_frames * 2 * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes()); // PCM chunk size
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM format
+    bytes.extend_from_slice(&2_u16.to_le_bytes()); // stereo
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    bytes.extend_from_slice(&4_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..total_frames {
+        let t = i as f32 / sample_rate as f32;
+        let sample = if amp > 0.0 {
+            (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amp
+        } else {
+            0.0
+        };
+        let s16 = (sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+        bytes.extend_from_slice(&s16.to_le_bytes());
+        bytes.extend_from_slice(&s16.to_le_bytes());
+    }
+    std::fs::write(path, bytes).expect("Failed to write test WAV");
+}
+
+#[test]
+fn test_no_stale_audio_after_natural_ends_and_flush() {
+    let tmp = std::env::temp_dir().join("stat_player_stale_audio_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let short_wav = tmp.join("short.wav");
+    let loud_wav = tmp.join("loud_old.wav");
+    let silent_wav = tmp.join("silent_new.wav");
+
+    write_wav_pcm16(&short_wav, 44100, 0.5, 440.0, 0.5);
+    write_wav_pcm16(&loud_wav, 44100, 2.0, 100.0, 0.8);
+    write_wav_pcm16(&silent_wav, 44100, 1.0, 0.0, 0.0);
+
+    let (mut engine, null_sink) = AudioEngine::new_null(44100);
+
+    // 1. Play 3 short tracks to their natural end (including 200ms drain tail)
+    for _ in 0..3 {
+        engine.load_file(&short_wav).expect("load short");
+        while !engine.is_track_ended() {
+            engine.fill_buffer();
+            null_sink.step(1024);
+        }
+    }
+
+    // 2. Load a long loud track and let the 1.5s ring buffer fill
+    engine.load_file(&loud_wav).expect("load loud");
+    engine.fill_buffer();
+
+    // 3. Immediately switch to a silent track (flush)
+    engine.load_file(&silent_wav).expect("load silent");
+
+    // 4. Step NullSink and assert NO old loud audio survived the flush
+    let mut max_peak = 0.0_f32;
+    for _ in 0..20 {
+        null_sink.step(1024);
+        max_peak = max_peak.max(engine.peak_left()).max(engine.peak_right());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        max_peak < 0.001,
+        "Stale audio from previous track survived flush! max_peak = {max_peak}"
+    );
+}

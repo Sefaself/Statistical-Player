@@ -407,7 +407,8 @@ impl AudioEngine {
     pub fn is_track_ended(&self) -> bool {
         if let Some(end_frame) = self.track_end_frame {
             let consumed = self.shared.frames_consumed.load(Ordering::Relaxed);
-            consumed >= end_frame
+            let drained = self.shared.drain_frames_consumed.load(Ordering::Relaxed);
+            consumed + drained >= end_frame
         } else {
             false
         }
@@ -465,6 +466,9 @@ impl AudioEngine {
         self.shared
             .end_of_audio_frame
             .store(u64::MAX, Ordering::Release);
+        self.shared
+            .drain_frames_consumed
+            .store(0, Ordering::Release);
 
         if let Some(ref mut resampler) = self.current_resampler {
             resampler.reset();
