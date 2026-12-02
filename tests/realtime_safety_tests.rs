@@ -165,4 +165,35 @@ fn test_audio_callback_zero_allocations() {
         drain_allocs, 0,
         "drain tail path allocated on heap ({drain_allocs} allocations)"
     );
+
+    // 9. Test flush + fade-out + fade-in path
+    shared.end_of_audio_frame.store(u64::MAX, Ordering::Relaxed);
+    for i in 0..1024 {
+        let _ = producer.push((i as f32) * 0.001);
+    }
+    let mut gain = 1.0_f32;
+    let consumed_now = shared.frames_consumed.load(Ordering::Relaxed);
+    shared
+        .discard_target
+        .store(consumed_now + 512, Ordering::Relaxed);
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    render_callback_f32(
+        &mut output_f32,
+        &mut consumer,
+        &shared,
+        &mut gain,
+        ramp_rate,
+    );
+    render_callback_f32(
+        &mut output_f32,
+        &mut consumer,
+        &shared,
+        &mut gain,
+        ramp_rate,
+    );
+    let fade_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        fade_allocs, 0,
+        "flush fade-out/fade-in path allocated on heap ({fade_allocs} allocations)"
+    );
 }

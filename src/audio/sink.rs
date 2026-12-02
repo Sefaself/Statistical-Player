@@ -12,6 +12,12 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// Linear fade-out duration on flush (seek, track change, stop) or pause, in milliseconds.
+pub const FADE_OUT_MS: f32 = 10.0;
+
+/// Linear fade-in duration after a flush or on resume, in milliseconds.
+pub const FADE_IN_MS: f32 = 10.0;
+
 /// Real-time safe state shared between player core and audio callback.
 #[derive(Debug)]
 pub struct CallbackShared {
@@ -109,9 +115,9 @@ impl CpalSink {
 
         let shared_cb = Arc::clone(&shared);
 
-        // Internal volume state inside callback to ramp smoothly over ~10ms
+        // Internal volume state inside callback to ramp smoothly over FADE_OUT_MS / FADE_IN_MS
         let mut current_gain = shared.volume_gain();
-        let ramp_rate = 1.0 / (sample_rate as f32 * 0.010); // ~10 ms ramp
+        let ramp_rate = 1.0 / (sample_rate as f32 * (FADE_OUT_MS / 1000.0));
 
         let err_fn = move |_err| {
             // Callback real-time rule: do not log or panic inside callback thread
@@ -223,17 +229,91 @@ fn drain_discard(consumer: &mut rtrb::Consumer<f32>, shared: &CallbackShared) {
         .store(current_consumed, Ordering::Relaxed);
 }
 
-/// Real-time audio render callback for `f32` buffers.
 #[inline(always)]
-pub fn render_callback_f32(
-    data: &mut [f32],
+fn drain_to_target(
+    consumer: &mut rtrb::Consumer<f32>,
+    discard_target: u64,
+    current_consumed: &mut u64,
+) {
+    while *current_consumed < discard_target {
+        if consumer.pop().is_ok() && consumer.pop().is_ok() {
+            *current_consumed += 1;
+        } else {
+            *current_consumed = discard_target;
+            break;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn next_output_frame(
     consumer: &mut rtrb::Consumer<f32>,
     shared: &CallbackShared,
     current_gain: &mut f32,
     ramp_rate: f32,
-) {
-    drain_discard(consumer, shared);
+    target_gain: f32,
+    discard_target: u64,
+    current_consumed: &mut u64,
+    drain_frames_rendered: &mut u64,
+    end_of_audio: u64,
+    initial_drain: u64,
+) -> (f32, f32) {
+    // 1. If a flush is pending, fade out old audio before discarding the remainder
+    if *current_consumed < discard_target {
+        if *current_gain > 0.0 {
+            if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
+                *current_consumed += 1;
+                *current_gain = (*current_gain - ramp_rate).max(0.0);
+                let out_l = l * *current_gain;
+                let out_r = r * *current_gain;
+                if *current_gain <= 0.0 {
+                    drain_to_target(consumer, discard_target, current_consumed);
+                }
+                return (out_l, out_r);
+            } else {
+                *current_consumed = discard_target;
+                *current_gain = 0.0;
+                return (0.0, 0.0);
+            }
+        } else {
+            drain_to_target(consumer, discard_target, current_consumed);
+            *current_gain = 0.0;
+        }
+    }
 
+    // 2. Normal playback (including fade-in from 0.0 after flush or resume, and fade-out on pause)
+    if *current_gain < target_gain {
+        *current_gain = (*current_gain + ramp_rate).min(target_gain);
+    } else if *current_gain > target_gain {
+        *current_gain = (*current_gain - ramp_rate).max(target_gain);
+    }
+
+    if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
+        *current_consumed += 1;
+        (l * *current_gain, r * *current_gain)
+    } else {
+        let current_frame = *current_consumed + initial_drain + *drain_frames_rendered;
+        if current_frame < end_of_audio {
+            shared.underruns.fetch_add(1, Ordering::Relaxed);
+        } else {
+            *drain_frames_rendered += 1;
+        }
+        (0.0, 0.0)
+    }
+}
+
+#[inline(always)]
+fn render_callback_impl<T, F>(
+    data: &mut [T],
+    consumer: &mut rtrb::Consumer<f32>,
+    shared: &CallbackShared,
+    current_gain: &mut f32,
+    ramp_rate: f32,
+    convert: F,
+) where
+    F: Fn(f32) -> T,
+{
     let target_gain = if shared.paused.load(Ordering::Relaxed) {
         0.0
     } else {
@@ -243,51 +323,37 @@ pub fn render_callback_f32(
     let frames = data.len() / 2;
     let mut block_peak_l = 0.0_f32;
     let mut block_peak_r = 0.0_f32;
-    let mut frames_rendered = 0_u64;
-    let mut drain_frames_rendered = 0_u64;
-    let initial_consumed = shared.frames_consumed.load(Ordering::Relaxed);
+    let mut current_consumed = shared.frames_consumed.load(Ordering::Relaxed);
+    let discard_target = shared.discard_target.load(Ordering::Relaxed);
     let initial_drain = shared.drain_frames_consumed.load(Ordering::Relaxed);
     let end_of_audio = shared.end_of_audio_frame.load(Ordering::Relaxed);
+    let mut drain_frames_rendered = 0_u64;
 
     for i in 0..frames {
-        // Ramp volume smoothly
-        if *current_gain < target_gain {
-            *current_gain = (*current_gain + ramp_rate).min(target_gain);
-        } else if *current_gain > target_gain {
-            *current_gain = (*current_gain - ramp_rate).max(target_gain);
+        let (out_l, out_r) = next_output_frame(
+            consumer,
+            shared,
+            current_gain,
+            ramp_rate,
+            target_gain,
+            discard_target,
+            &mut current_consumed,
+            &mut drain_frames_rendered,
+            end_of_audio,
+            initial_drain,
+        );
+
+        let abs_l = out_l.abs();
+        let abs_r = out_r.abs();
+        if abs_l > block_peak_l {
+            block_peak_l = abs_l;
+        }
+        if abs_r > block_peak_r {
+            block_peak_r = abs_r;
         }
 
-        let l_sample = consumer.pop();
-        let r_sample = consumer.pop();
-
-        if let (Ok(l), Ok(r)) = (l_sample, r_sample) {
-            let out_l = l * *current_gain;
-            let out_r = r * *current_gain;
-
-            let abs_l = out_l.abs();
-            let abs_r = out_r.abs();
-            if abs_l > block_peak_l {
-                block_peak_l = abs_l;
-            }
-            if abs_r > block_peak_r {
-                block_peak_r = abs_r;
-            }
-
-            data[i * 2] = out_l;
-            data[i * 2 + 1] = out_r;
-            frames_rendered += 1;
-        } else {
-            // Buffer empty: silence
-            data[i * 2] = 0.0;
-            data[i * 2 + 1] = 0.0;
-            let current_frame =
-                initial_consumed + initial_drain + frames_rendered + drain_frames_rendered;
-            if current_frame < end_of_audio {
-                shared.underruns.fetch_add(1, Ordering::Relaxed);
-            } else {
-                drain_frames_rendered += 1;
-            }
-        }
+        data[i * 2] = convert(out_l);
+        data[i * 2 + 1] = convert(out_r);
     }
 
     shared
@@ -298,12 +364,24 @@ pub fn render_callback_f32(
         .store(block_peak_r.to_bits(), Ordering::Relaxed);
     shared
         .frames_consumed
-        .fetch_add(frames_rendered, Ordering::Relaxed);
+        .store(current_consumed, Ordering::Relaxed);
     if drain_frames_rendered > 0 {
         shared
             .drain_frames_consumed
             .fetch_add(drain_frames_rendered, Ordering::Relaxed);
     }
+}
+
+/// Real-time audio render callback for `f32` buffers.
+#[inline(always)]
+pub fn render_callback_f32(
+    data: &mut [f32],
+    consumer: &mut rtrb::Consumer<f32>,
+    shared: &CallbackShared,
+    current_gain: &mut f32,
+    ramp_rate: f32,
+) {
+    render_callback_impl(data, consumer, shared, current_gain, ramp_rate, |s| s);
 }
 
 /// Real-time audio render callback for `i16` buffers.
@@ -315,76 +393,9 @@ pub fn render_callback_i16(
     current_gain: &mut f32,
     ramp_rate: f32,
 ) {
-    drain_discard(consumer, shared);
-
-    let target_gain = if shared.paused.load(Ordering::Relaxed) {
-        0.0
-    } else {
-        f32::from_bits(shared.volume_target_bits.load(Ordering::Relaxed))
-    };
-
-    let frames = data.len() / 2;
-    let mut block_peak_l = 0.0_f32;
-    let mut block_peak_r = 0.0_f32;
-    let mut frames_rendered = 0_u64;
-    let mut drain_frames_rendered = 0_u64;
-    let initial_consumed = shared.frames_consumed.load(Ordering::Relaxed);
-    let initial_drain = shared.drain_frames_consumed.load(Ordering::Relaxed);
-    let end_of_audio = shared.end_of_audio_frame.load(Ordering::Relaxed);
-
-    for i in 0..frames {
-        if *current_gain < target_gain {
-            *current_gain = (*current_gain + ramp_rate).min(target_gain);
-        } else if *current_gain > target_gain {
-            *current_gain = (*current_gain - ramp_rate).max(target_gain);
-        }
-
-        let l_sample = consumer.pop();
-        let r_sample = consumer.pop();
-
-        if let (Ok(l), Ok(r)) = (l_sample, r_sample) {
-            let out_l = l * *current_gain;
-            let out_r = r * *current_gain;
-
-            let abs_l = out_l.abs();
-            let abs_r = out_r.abs();
-            if abs_l > block_peak_l {
-                block_peak_l = abs_l;
-            }
-            if abs_r > block_peak_r {
-                block_peak_r = abs_r;
-            }
-
-            data[i * 2] = (out_l * 32767.0).clamp(-32768.0, 32767.0) as i16;
-            data[i * 2 + 1] = (out_r * 32767.0).clamp(-32768.0, 32767.0) as i16;
-            frames_rendered += 1;
-        } else {
-            data[i * 2] = 0;
-            data[i * 2 + 1] = 0;
-            let current_frame =
-                initial_consumed + initial_drain + frames_rendered + drain_frames_rendered;
-            if current_frame < end_of_audio {
-                shared.underruns.fetch_add(1, Ordering::Relaxed);
-            } else {
-                drain_frames_rendered += 1;
-            }
-        }
-    }
-
-    shared
-        .peak_l_bits
-        .store(block_peak_l.to_bits(), Ordering::Relaxed);
-    shared
-        .peak_r_bits
-        .store(block_peak_r.to_bits(), Ordering::Relaxed);
-    shared
-        .frames_consumed
-        .fetch_add(frames_rendered, Ordering::Relaxed);
-    if drain_frames_rendered > 0 {
-        shared
-            .drain_frames_consumed
-            .fetch_add(drain_frames_rendered, Ordering::Relaxed);
-    }
+    render_callback_impl(data, consumer, shared, current_gain, ramp_rate, |s| {
+        (s * 32767.0).clamp(-32768.0, 32767.0) as i16
+    });
 }
 
 /// Real-time audio render callback for `i32` buffers.
@@ -396,76 +407,9 @@ pub fn render_callback_i32(
     current_gain: &mut f32,
     ramp_rate: f32,
 ) {
-    drain_discard(consumer, shared);
-
-    let target_gain = if shared.paused.load(Ordering::Relaxed) {
-        0.0
-    } else {
-        f32::from_bits(shared.volume_target_bits.load(Ordering::Relaxed))
-    };
-
-    let frames = data.len() / 2;
-    let mut block_peak_l = 0.0_f32;
-    let mut block_peak_r = 0.0_f32;
-    let mut frames_rendered = 0_u64;
-    let mut drain_frames_rendered = 0_u64;
-    let initial_consumed = shared.frames_consumed.load(Ordering::Relaxed);
-    let initial_drain = shared.drain_frames_consumed.load(Ordering::Relaxed);
-    let end_of_audio = shared.end_of_audio_frame.load(Ordering::Relaxed);
-
-    for i in 0..frames {
-        if *current_gain < target_gain {
-            *current_gain = (*current_gain + ramp_rate).min(target_gain);
-        } else if *current_gain > target_gain {
-            *current_gain = (*current_gain - ramp_rate).max(target_gain);
-        }
-
-        let l_sample = consumer.pop();
-        let r_sample = consumer.pop();
-
-        if let (Ok(l), Ok(r)) = (l_sample, r_sample) {
-            let out_l = l * *current_gain;
-            let out_r = r * *current_gain;
-
-            let abs_l = out_l.abs();
-            let abs_r = out_r.abs();
-            if abs_l > block_peak_l {
-                block_peak_l = abs_l;
-            }
-            if abs_r > block_peak_r {
-                block_peak_r = abs_r;
-            }
-
-            data[i * 2] = (out_l * 2147483647.0).clamp(-2147483648.0, 2147483647.0) as i32;
-            data[i * 2 + 1] = (out_r * 2147483647.0).clamp(-2147483648.0, 2147483647.0) as i32;
-            frames_rendered += 1;
-        } else {
-            data[i * 2] = 0;
-            data[i * 2 + 1] = 0;
-            let current_frame =
-                initial_consumed + initial_drain + frames_rendered + drain_frames_rendered;
-            if current_frame < end_of_audio {
-                shared.underruns.fetch_add(1, Ordering::Relaxed);
-            } else {
-                drain_frames_rendered += 1;
-            }
-        }
-    }
-
-    shared
-        .peak_l_bits
-        .store(block_peak_l.to_bits(), Ordering::Relaxed);
-    shared
-        .peak_r_bits
-        .store(block_peak_r.to_bits(), Ordering::Relaxed);
-    shared
-        .frames_consumed
-        .fetch_add(frames_rendered, Ordering::Relaxed);
-    if drain_frames_rendered > 0 {
-        shared
-            .drain_frames_consumed
-            .fetch_add(drain_frames_rendered, Ordering::Relaxed);
-    }
+    render_callback_impl(data, consumer, shared, current_gain, ramp_rate, |s| {
+        (s * 2147483647.0).clamp(-2147483648.0, 2147483647.0) as i32
+    });
 }
 
 /// Null audio sink for tests and headless CI environments.
@@ -474,6 +418,7 @@ pub struct NullSink {
     channels: u16,
     consumer: std::sync::Mutex<Option<rtrb::Consumer<f32>>>,
     shared: Arc<CallbackShared>,
+    current_gain: std::sync::Mutex<f32>,
 }
 
 impl NullSink {
@@ -482,12 +427,27 @@ impl NullSink {
         shared: Arc<CallbackShared>,
         sample_rate: u32,
     ) -> Self {
+        let initial_gain = shared.volume_gain();
         Self {
             sample_rate,
             channels: 2,
             consumer: std::sync::Mutex::new(Some(consumer)),
             shared,
+            current_gain: std::sync::Mutex::new(initial_gain),
         }
+    }
+
+    /// Renders stereo f32 samples into `data` using the real `render_callback_f32`
+    /// (including fade-out on flush, fade-in, and pause/resume ramps).
+    pub fn step_into(&self, data: &mut [f32]) -> usize {
+        let mut guard = self.consumer.lock().unwrap();
+        let Some(ref mut consumer) = *guard else {
+            return 0;
+        };
+        let mut gain = self.current_gain.lock().unwrap();
+        let ramp_rate = 1.0 / (self.sample_rate as f32 * (FADE_OUT_MS / 1000.0));
+        render_callback_f32(data, consumer, &self.shared, &mut gain, ramp_rate);
+        data.len() / 2
     }
 
     /// Manually consume `frames` from the ring buffer in tests.

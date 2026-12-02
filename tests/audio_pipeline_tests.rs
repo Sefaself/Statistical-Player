@@ -230,3 +230,49 @@ fn test_no_stale_audio_after_natural_ends_and_flush() {
         "Stale audio from previous track survived flush! max_peak = {max_peak}"
     );
 }
+
+#[test]
+fn test_seek_fade_prevents_click_on_loud_sine() {
+    let tmp = std::env::temp_dir().join("stat_player_seek_fade_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let sine_wav = tmp.join("loud_440.wav");
+    write_wav_pcm16(&sine_wav, 44100, 3.0, 440.0, 0.95);
+
+    let (mut engine, null_sink) = AudioEngine::new_null(44100);
+    engine.load_file(&sine_wav).expect("load loud_440");
+
+    // Render 1024 frames before seek
+    let mut before_buf = vec![0.0_f32; 1024 * 2];
+    null_sink.step_into(&mut before_buf);
+    let last_before = before_buf[before_buf.len() - 2];
+
+    // Seek to 1.234s (random phase jump in 440 Hz sine)
+    engine
+        .seek(Duration::from_millis(1234))
+        .expect("seek failed");
+
+    // Render 2048 frames across the flush fade-out + discard + fade-in (keeping buffer fed)
+    let mut after_buf = vec![0.0_f32; 2048 * 2];
+    for chunk in after_buf.chunks_mut(512 * 2) {
+        engine.fill_buffer();
+        null_sink.step_into(chunk);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Measure largest sample-to-sample jump on left channel across the boundary and entire transition
+    let mut max_jump = (after_buf[0] - last_before).abs();
+    for i in 1..2048 {
+        let jump = (after_buf[i * 2] - after_buf[(i - 1) * 2]).abs();
+        if jump > max_jump {
+            max_jump = jump;
+        }
+    }
+
+    // Without fade, seeking a 0.95-amplitude 440 Hz sine can jump up to ~1.9.
+    // With 10ms linear fade-out + fade-in, max step-to-step delta stays well below 0.12.
+    assert!(
+        max_jump < 0.12,
+        "Click detected across seek! max sample-to-sample jump = {max_jump}"
+    );
+}
