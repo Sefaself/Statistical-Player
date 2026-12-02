@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
+use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::Accessor;
@@ -75,7 +76,8 @@ fn codec_label(file_type: FileType, path: &Path) -> String {
 }
 
 fn read_track_item(id: u64, path: &Path) -> Result<TrackItem, ()> {
-    let tagged = match Probe::open(path).and_then(|p| p.read()) {
+    let parse_opts = ParseOptions::new().read_cover_art(false);
+    let tagged = match Probe::open(path).and_then(|p| p.options(parse_opts).read()) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!("Skipping unreadable audio file {}: {e}", path.display());
