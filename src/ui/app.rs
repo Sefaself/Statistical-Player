@@ -8,7 +8,7 @@ use egui::{CentralPanel, RichText, containers::panel::Panel};
 
 use crate::core::{PlayerCommand, PlayerHandle, PlayerSnapshot, Settings, ThemeSetting, TrackItem};
 use crate::library::{LoaderEvent, load_folder};
-use crate::ui::control_bar::show_control_bar;
+use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::queue_table::show_queue_table;
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
 
@@ -16,6 +16,7 @@ pub struct StatisticalPlayerApp {
     settings: Settings,
     player: PlayerHandle,
     snapshot: Arc<PlayerSnapshot>,
+    control_bar: ControlBarState,
     ui_tracks: Vec<TrackItem>,
     is_loading: bool,
     display_core_queue: bool,
@@ -38,6 +39,7 @@ impl StatisticalPlayerApp {
             settings,
             player,
             snapshot,
+            control_bar: ControlBarState::default(),
             ui_tracks: Vec::new(),
             is_loading: false,
             display_core_queue: false,
@@ -194,9 +196,15 @@ impl eframe::App for StatisticalPlayerApp {
         });
 
         // Bottom control bar
-        Panel::bottom("bottom_bar").min_size(56.0).show(ui, |ui| {
+        Panel::bottom("bottom_bar").min_size(84.0).show(ui, |ui| {
             ui.add_space(4.0);
-            show_control_bar(ui, &self.player, &self.snapshot, tokens);
+            show_control_bar(
+                ui,
+                &self.player,
+                &self.snapshot,
+                &mut self.control_bar,
+                tokens,
+            );
             ui.add_space(4.0);
         });
 
