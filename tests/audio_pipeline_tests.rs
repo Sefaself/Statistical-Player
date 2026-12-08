@@ -1,10 +1,13 @@
 //! Automated tests for the audio engine, Symphonia source decoding, and NullSink.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use statistical_player::audio::AudioEngine;
 use statistical_player::audio::AudioSource;
+use statistical_player::audio::{CallbackShared, NullSink};
 
 fn fixture_path() -> PathBuf {
     PathBuf::from("tests/fixtures/wav_16bit.wav")
@@ -274,5 +277,51 @@ fn test_seek_fade_prevents_click_on_loud_sine() {
     assert!(
         max_jump < 0.12,
         "Click detected across seek! max sample-to-sample jump = {max_jump}"
+    );
+}
+
+#[test]
+fn test_fade_in_waits_for_new_audio_after_seek_gap() {
+    // Reproduces the seek window where the callback drains the old buffer before the
+    // decoder has refilled it. The fade-in must not run during that silence, otherwise
+    // the first new sample already plays at full gain and clicks.
+    let sample_rate = 48_000;
+    let capacity = (1.5 * sample_rate as f64 * 2.0) as usize;
+    let (mut producer, consumer) = rtrb::RingBuffer::new(capacity);
+    let shared = Arc::new(CallbackShared::default());
+    let sink = NullSink::new(consumer, Arc::clone(&shared), sample_rate);
+
+    // Old audio: 1024 loud frames in the ring buffer.
+    let old_frames = 1024_u64;
+    for _ in 0..old_frames * 2 {
+        let _ = producer.push(0.9);
+    }
+
+    // A seek publishes discard_target = frames written (the end of the old audio).
+    shared.discard_target.store(old_frames, Ordering::Release);
+
+    // Callback runs while the seek is still refilling: fades out old audio, discards
+    // the rest, then renders silence because the producer has not pushed new frames yet.
+    let mut gap_buf = vec![0.0_f32; 2048 * 2];
+    sink.step_into(&mut gap_buf);
+
+    // New audio arrives only now.
+    for _ in 0..480 * 2 {
+        let _ = producer.push(0.9);
+    }
+
+    let mut after = vec![0.0_f32; 480 * 2];
+    sink.step_into(&mut after);
+
+    let first_new_sample = after[0].abs();
+    assert!(
+        first_new_sample < 0.05,
+        "New audio after a seek gap must fade in from silence, first sample = {first_new_sample}"
+    );
+
+    let last_new_sample = after[after.len() - 2].abs();
+    assert!(
+        last_new_sample > 0.85,
+        "Fade-in should reach full gain after 10 ms, last sample = {last_new_sample}"
     );
 }

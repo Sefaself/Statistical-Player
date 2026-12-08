@@ -283,14 +283,16 @@ fn next_output_frame(
     }
 
     // 2. Normal playback (including fade-in from 0.0 after flush or resume, and fade-out on pause)
-    if *current_gain < target_gain {
-        *current_gain = (*current_gain + ramp_rate).min(target_gain);
-    } else if *current_gain > target_gain {
-        *current_gain = (*current_gain - ramp_rate).max(target_gain);
-    }
-
     if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
         *current_consumed += 1;
+        // Ramp only while real audio is playing. After a seek the ring buffer can be
+        // empty for a few milliseconds while the decoder refills; ramping during that
+        // silence would reach full gain before the first new sample and click.
+        if *current_gain < target_gain {
+            *current_gain = (*current_gain + ramp_rate).min(target_gain);
+        } else if *current_gain > target_gain {
+            *current_gain = (*current_gain - ramp_rate).max(target_gain);
+        }
         (l * *current_gain, r * *current_gain)
     } else {
         let current_frame = *current_consumed + initial_drain + *drain_frames_rendered;
