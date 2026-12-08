@@ -1,7 +1,7 @@
 //! Bottom transport control bar with fixed-center transport buttons,
 //! truncated now-playing metadata, seek slider, volume/mute control, and time readout.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Rect, RichText, Slider, Ui, UiBuilder, Vec2, pos2};
 
@@ -11,6 +11,13 @@ use crate::core::{
 use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 
+/// How close the player snapshot must be to a seek target before the slider
+/// switches from the pending target back to the snapshot position.
+const SEEK_SETTLE_TOLERANCE_SECS: f64 = 0.25;
+
+/// Safety net: stop showing a pending seek target after this long.
+const SEEK_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// UI-local transient state for the control bar (seek drag preview & mute memory).
 #[derive(Debug, Clone)]
 pub struct ControlBarState {
@@ -19,6 +26,10 @@ pub struct ControlBarState {
     /// Position playback was already at when the current slider gesture began.
     /// Releasing at this position does not need a Seek, so it is not sent.
     pub seek_anchor: Option<Duration>,
+    /// Seek target that was sent but not yet reflected in the player snapshot.
+    /// While pending, the slider keeps showing this target instead of snapping
+    /// back to the old snapshot position. Holds (target, time sent).
+    pub seek_pending: Option<(Duration, Instant)>,
     pub muted: bool,
     pub pre_mute_volume: f32,
 }
@@ -29,6 +40,7 @@ impl Default for ControlBarState {
             seek_dragging: false,
             seek_preview_secs: 0.0,
             seek_anchor: None,
+            seek_pending: None,
             muted: false,
             pre_mute_volume: 1.0,
         }
@@ -102,8 +114,22 @@ pub fn show_control_bar(
     tokens: ThemeTokens,
 ) {
     let total_dur_secs = snapshot.duration.as_secs_f64();
+
+    // Drop the pending seek once the snapshot reflects it (or if it never arrives).
+    if let Some((target, sent_at)) = state.seek_pending {
+        let arrived = (snapshot.position.as_secs_f64() - target.as_secs_f64()).abs()
+            <= SEEK_SETTLE_TOLERANCE_SECS;
+        if arrived || sent_at.elapsed() >= SEEK_PENDING_TIMEOUT {
+            state.seek_pending = None;
+        }
+    }
+
     let current_pos_secs = if state.seek_dragging {
         state.seek_preview_secs
+    } else if let Some((target, _)) = state.seek_pending {
+        // Keep showing the target: the snapshot still has the pre-seek position
+        // until the audio thread has processed the seek.
+        target.as_secs_f64()
     } else {
         snapshot.position.as_secs_f64()
     };
@@ -400,6 +426,7 @@ pub fn show_control_bar(
 
         if seek_resp.drag_started() {
             state.seek_dragging = true;
+            state.seek_pending = None;
             // Remember where playback already was before the gesture changed the slider.
             state.seek_anchor = Some(Duration::from_secs_f64(
                 current_pos_secs.clamp(0.0, max_secs),
@@ -420,10 +447,21 @@ pub fn show_control_bar(
             let target = seek_on_release(was_dragging, state.seek_anchor.take(), released);
             if let Some(target) = target {
                 let _ = player.send(PlayerCommand::Seek(target));
+                // Hold the slider on the target until the snapshot catches up,
+                // otherwise it briefly snaps back to the pre-seek position.
+                if snapshot.state != PlaybackState::Stopped {
+                    state.seek_pending = Some((target, Instant::now()));
+                }
+            } else {
+                state.seek_pending = None;
             }
         } else if seek_resp.changed() {
             // Keyboard or accessibility adjustment: one seek per change.
-            let _ = player.send(PlayerCommand::Seek(Duration::from_secs_f64(slider_val)));
+            let target = Duration::from_secs_f64(slider_val);
+            let _ = player.send(PlayerCommand::Seek(target));
+            if snapshot.state != PlaybackState::Stopped {
+                state.seek_pending = Some((target, Instant::now()));
+            }
         }
     });
 }
