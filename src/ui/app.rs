@@ -34,8 +34,13 @@ impl StatisticalPlayerApp {
         configure_theming(&cc.egui_ctx, settings.theme);
 
         let snapshot = player.snapshot();
+        let initial_folder = settings
+            .last_opened_folder
+            .as_ref()
+            .filter(|p| p.is_dir())
+            .cloned();
 
-        Self {
+        let mut app = Self {
             settings,
             player,
             snapshot,
@@ -46,7 +51,13 @@ impl StatisticalPlayerApp {
             folder_pick_rx: None,
             loader_rx: None,
             loader_handle: None,
+        };
+
+        if let Some(folder) = initial_folder {
+            app.start_loading_folder(folder, &cc.egui_ctx);
         }
+
+        app
     }
 
     fn start_folder_picker(&mut self, ctx: &egui::Context) {
