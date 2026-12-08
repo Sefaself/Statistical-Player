@@ -2,7 +2,7 @@
 
 A fast, (yet-to-be) good-looking, cross-platform desktop music player written in pure Rust, inspired by my own heavily customized foobar2000 layout :3
 
-> **Status: early development (Phase 1, pre-v0.1).** You can open a folder, browse it in a queue table and play it with a basic control bar. Everything else from the plan is still ahead.
+> **Status: early development (Phase 1, pre-v0.1).** You can open or drop a folder, browse it in a queue table and play it with a basic control bar. Everything else from the plan is still ahead.
 
 ## Goals
 
@@ -18,10 +18,12 @@ The full development plan is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 - Decoding with [symphonia](https://github.com/pdeljanov/Symphonia), output with [cpal](https://github.com/RustAudio/cpal), through a lock-free ring buffer.
 - Resampling to the device sample rate, seeking, end-of-track drain.
-- Open a folder (subfolders included) and browse thousands of tracks in a virtualized queue table.
+- Open a folder (subfolders included) or drag and drop one onto the window, and browse thousands of tracks in a virtualized queue table.
+- Remembers the last opened folder.
 - Play, pause, stop, next, previous, restart, randomize, repeat modes, seek slider, volume and mute.
 - Click-free seeking and track changes.
 - A dedicated audio thread and a player core thread, with skip-on-failure for broken files.
+- F12 debug overlay (frame time, underruns, buffer fill, device rate).
 - A library audit tool that checks every file in a folder.
 - Real-time safety test: the audio callback is checked for zero allocations.
 
@@ -38,6 +40,7 @@ cargo run -- scan <folder>                  # time the folder loader
 cargo run -- play <file>                    # play one file with position and peak readout
 cargo run -- queue <f1> <f2> ... [--repeat off|track|queue]
 cargo test                                  # full test suite (uses a null audio sink)
+cargo build --release                       # single standalone executable in target/release
 ```
 
 ## Project layout
@@ -46,9 +49,11 @@ cargo test                                  # full test suite (uses a null audio
 src/core/      player core thread, queue, commands, snapshot, settings
 src/audio/     decoder, resampler, audio thread, sinks
 src/library/   folder loader, audit tool
-src/ui/        egui window, theme, fonts, queue table, control bar
+src/ui/        egui window, theme, fonts, queue table, control bar, debug overlay
 docs/          roadmap, decisions log, phase plans
 ```
+
+Settings are saved as a plain `settings.toml` in your OS config folder (on Windows: `%APPDATA%\statistical-player\StatisticalPlayer\config\`). Your music files are never modified.
 
 ## Contributing
 
@@ -56,7 +61,7 @@ This is a personal learning project and development is slow and deliberate (one 
 
 ## License
 
-[GPL-V3.0](LICENSE).
+[GPL-3.0](LICENSE). If you build on this, keep it open too.
 
 Bundled assets keep their own licenses: the Poppins font is under the SIL Open Font License (see `assets/fonts/OFL.txt`) and the Phosphor icons are under MIT (see `assets/fonts/phosphor/`).
 
