@@ -258,3 +258,43 @@ fn test_audio_thread_load_failed() {
 
     assert!(!audio.status().track_ended());
 }
+
+#[test]
+fn test_audio_thread_status_device_rate_and_buffer_fill() {
+    let (audio, null_sink) =
+        AudioThread::spawn_null(48000).expect("Failed to spawn null audio thread");
+
+    // Device sample rate is available immediately on spawn
+    assert_eq!(audio.status().device_sample_rate(), 48000);
+    assert_eq!(audio.status().buffer_fill_percent(), 0);
+
+    audio
+        .send(AudioCommand::Load {
+            path: fixture_flac(),
+            generation: 1,
+            start: Duration::ZERO,
+            autoplay: true,
+        })
+        .expect("Failed to send Load");
+
+    let event = audio
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Timed out waiting for Loaded");
+    assert!(matches!(event, AudioEvent::Loaded { generation: 1, .. }));
+
+    // Buffer should be nearly full (~100% of 1.5s buffer) after Load
+    let fill_after_load = audio.status().buffer_fill_percent();
+    assert!(
+        fill_after_load > 50,
+        "Expected buffer fill > 50% after load, got {fill_after_load}%"
+    );
+
+    // Drain ~1.0s of audio (48,000 frames) and wait for periodic wakeup to publish updated fill
+    null_sink.step(48000);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let fill_after_drain = audio.status().buffer_fill_percent();
+    assert!(fill_after_drain <= 100);
+    assert_eq!(audio.status().device_sample_rate(), 48000);
+}

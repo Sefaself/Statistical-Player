@@ -8,7 +8,7 @@
 use anyhow::{Context, Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::audio::engine::AudioEngine;
@@ -75,6 +75,10 @@ pub struct AudioStatus {
     gen_ended: AtomicU64,
     /// Current playback position in microseconds.
     position_micros: AtomicU64,
+    /// Output device sample rate in Hz (set once on initialization / load).
+    device_sample_rate: AtomicU32,
+    /// Ring buffer fill percentage (0..=100), updated on existing audio thread wakeups.
+    buffer_fill_percent: AtomicU8,
     /// Engine callback shared atomics (underruns, peaks, volume, paused).
     shared: Arc<CallbackShared>,
 }
@@ -85,6 +89,8 @@ impl AudioStatus {
         Self {
             gen_ended: AtomicU64::new(pack_gen_ended(0, false)),
             position_micros: AtomicU64::new(0),
+            device_sample_rate: AtomicU32::new(0),
+            buffer_fill_percent: AtomicU8::new(0),
             shared,
         }
     }
@@ -107,6 +113,16 @@ impl AudioStatus {
     /// Current playback position.
     pub fn position(&self) -> Duration {
         Duration::from_micros(self.position_micros.load(Ordering::Relaxed))
+    }
+
+    /// Output device sample rate in Hz.
+    pub fn device_sample_rate(&self) -> u32 {
+        self.device_sample_rate.load(Ordering::Relaxed)
+    }
+
+    /// Ring buffer fill percentage (0..=100).
+    pub fn buffer_fill_percent(&self) -> u8 {
+        self.buffer_fill_percent.load(Ordering::Relaxed)
     }
 
     /// Counter of underrun occurrences.
@@ -153,6 +169,15 @@ impl AudioStatus {
         self.position_micros
             .store(pos.as_micros() as u64, Ordering::Relaxed);
     }
+
+    pub(crate) fn set_device_sample_rate(&self, rate: u32) {
+        self.device_sample_rate.store(rate, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_buffer_fill_percent(&self, pct: u8) {
+        self.buffer_fill_percent
+            .store(pct.min(100), Ordering::Relaxed);
+    }
 }
 
 /// Handle to the background audio thread.
@@ -176,6 +201,7 @@ impl AudioThread {
                 let engine = match AudioEngine::new() {
                     Ok(e) => {
                         let status = Arc::new(AudioStatus::new(Arc::clone(e.shared())));
+                        status.set_device_sample_rate(e.sink_sample_rate());
                         let _ = init_tx.send(Ok(Arc::clone(&status)));
                         (e, status)
                     }
@@ -212,6 +238,7 @@ impl AudioThread {
             .spawn(move || {
                 let (engine, null_sink) = AudioEngine::new_null(sample_rate);
                 let status = Arc::new(AudioStatus::new(Arc::clone(engine.shared())));
+                status.set_device_sample_rate(engine.sink_sample_rate());
                 let _ = init_tx.send((Arc::clone(&status), null_sink));
 
                 run_audio_thread_loop(engine, status, cmd_rx, event_tx);
@@ -307,6 +334,8 @@ fn handle_command(
                     if start > Duration::ZERO {
                         let _ = engine.seek(start);
                     }
+                    status.set_device_sample_rate(engine.sink_sample_rate());
+                    status.set_buffer_fill_percent(engine.buffer_fill_percent());
                     status.set_position(engine.position());
                     let _ = event_tx.send(AudioEvent::Loaded {
                         generation,
@@ -344,12 +373,14 @@ fn handle_command(
             *is_playing = false;
             status.set_generation_and_track_ended(*current_generation, false);
             status.set_position(Duration::ZERO);
+            status.set_buffer_fill_percent(engine.buffer_fill_percent());
         }
         AudioCommand::Seek(target) => {
             // Clear track_ended as soon as Seek is handled
             status.set_generation_and_track_ended(*current_generation, false);
             let _ = engine.seek(target);
             status.set_position(engine.position());
+            status.set_buffer_fill_percent(engine.buffer_fill_percent());
         }
         AudioCommand::SetVolume(vol) => {
             engine.set_volume(vol);
@@ -440,6 +471,7 @@ fn run_audio_thread_loop(
             }
 
             status.set_position(engine.position());
+            status.set_buffer_fill_percent(engine.buffer_fill_percent());
 
             if engine.is_track_ended() {
                 status.set_track_ended(current_generation, true);

@@ -551,6 +551,16 @@ impl AudioEngine {
         let capacity = ring_buffer_capacity(self.sink.sample_rate());
         capacity.saturating_sub(self.producer.slots()) / 2
     }
+
+    /// Returns the current ring buffer fill percentage (0..=100).
+    pub fn buffer_fill_percent(&self) -> u8 {
+        let capacity_frames = ring_buffer_capacity(self.sink.sample_rate()) / 2;
+        if capacity_frames == 0 {
+            return 0;
+        }
+        let buffered = self.buffered_frames().min(capacity_frames);
+        ((buffered * 100) / capacity_frames) as u8
+    }
 }
 
 /// Helper wrapper so Arc<NullSink> can be boxed as dyn AudioSink.

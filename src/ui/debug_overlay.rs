@@ -111,16 +111,22 @@ impl DebugOverlayState {
                                 .color(tokens.primary_text),
                         );
                         ui.label(
-                            RichText::new("Buffer fill:   N/A (not in AudioStatus)")
-                                .monospace()
-                                .size(11.0)
-                                .color(tokens.secondary_text),
+                            RichText::new(format!(
+                                "Buffer fill:   {}%",
+                                status.buffer_fill_percent()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(tokens.primary_text),
                         );
                         ui.label(
-                            RichText::new("Device rate:   N/A (not in AudioStatus)")
-                                .monospace()
-                                .size(11.0)
-                                .color(tokens.secondary_text),
+                            RichText::new(format!(
+                                "Device rate:   {} Hz",
+                                status.device_sample_rate()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(tokens.primary_text),
                         );
                         ui.label(
                             RichText::new(format!(
