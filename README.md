@@ -56,7 +56,7 @@ This is a personal learning project and development is slow and deliberate (one 
 
 ## License
 
-[MIT](LICENSE).
+[GPL-V3.0](LICENSE).
 
 Bundled assets keep their own licenses: the Poppins font is under the SIL Open Font License (see `assets/fonts/OFL.txt`) and the Phosphor icons are under MIT (see `assets/fonts/phosphor/`).
 
