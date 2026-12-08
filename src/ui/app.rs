@@ -9,6 +9,7 @@ use egui::{CentralPanel, RichText, containers::panel::Panel};
 use crate::core::{PlayerCommand, PlayerHandle, PlayerSnapshot, Settings, ThemeSetting, TrackItem};
 use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
+use crate::ui::debug_overlay::DebugOverlayState;
 use crate::ui::queue_table::show_queue_table;
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
 
@@ -17,6 +18,7 @@ pub struct StatisticalPlayerApp {
     player: PlayerHandle,
     snapshot: Arc<PlayerSnapshot>,
     control_bar: ControlBarState,
+    debug_overlay: DebugOverlayState,
     ui_tracks: Vec<TrackItem>,
     is_loading: bool,
     display_core_queue: bool,
@@ -45,6 +47,7 @@ impl StatisticalPlayerApp {
             player,
             snapshot,
             control_bar: ControlBarState::default(),
+            debug_overlay: DebugOverlayState::default(),
             ui_tracks: Vec::new(),
             is_loading: false,
             display_core_queue: false,
@@ -149,6 +152,8 @@ impl StatisticalPlayerApp {
 
 impl eframe::App for StatisticalPlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_start = self.debug_overlay.visible.then(std::time::Instant::now);
+
         // Poll loader/picker channels and read latest snapshot (no request_repaint here!)
         self.poll_background_events(ui.ctx());
 
@@ -300,6 +305,12 @@ impl eframe::App for StatisticalPlayerApp {
                         });
                 });
         }
+
+        if let Some(start) = frame_start {
+            self.debug_overlay.record_frame_time(start.elapsed());
+        }
+        self.debug_overlay
+            .update_and_draw(ui, &self.player, &self.snapshot, tokens);
     }
 
     fn on_exit(&mut self) {

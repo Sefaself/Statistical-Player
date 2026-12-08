@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod control_bar;
+pub mod debug_overlay;
 pub mod fonts;
 pub mod icons;
 pub mod queue_table;
