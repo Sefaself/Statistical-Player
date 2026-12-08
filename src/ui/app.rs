@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use egui::{CentralPanel, RichText, containers::panel::Panel};
 
 use crate::core::{PlayerCommand, PlayerHandle, PlayerSnapshot, Settings, ThemeSetting, TrackItem};
-use crate::library::{LoaderEvent, load_folder};
+use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::queue_table::show_queue_table;
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
@@ -152,6 +152,27 @@ impl eframe::App for StatisticalPlayerApp {
         // Poll loader/picker channels and read latest snapshot (no request_repaint here!)
         self.poll_background_events(ui.ctx());
 
+        // Handle drag-and-drop files/folders
+        let (dropped_files, is_hovering_files) = ui
+            .ctx()
+            .input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
+        if !dropped_files.is_empty() {
+            for file in &dropped_files {
+                let path = file.path();
+                if path.is_dir() {
+                    self.start_loading_folder(path.to_path_buf(), ui.ctx());
+                    break;
+                } else if path.is_file()
+                    && is_supported_extension(path)
+                    && let Some(parent) = path.parent()
+                    && parent.is_dir()
+                {
+                    self.start_loading_folder(parent.to_path_buf(), ui.ctx());
+                    break;
+                }
+            }
+        }
+
         let latest = self.player.snapshot();
         if latest.version != self.snapshot.version {
             self.snapshot = latest;
@@ -258,6 +279,27 @@ impl eframe::App for StatisticalPlayerApp {
                 }
             }
         });
+
+        if is_hovering_files {
+            egui::Area::new(ui.scope_id().with("drag_drop_hint"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(tokens.raised)
+                        .stroke(egui::Stroke::new(2.0, tokens.accent))
+                        .inner_margin(egui::Margin::same(20))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Drop folder or audio file to open")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(tokens.primary_text),
+                            );
+                        });
+                });
+        }
     }
 
     fn on_exit(&mut self) {
