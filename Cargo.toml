@@ -2,6 +2,9 @@
 name = "statistical-player"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Desktop music player in Rust with coverflow, visualizations, synced lyrics, and listening statistics."
+repository = "https://github.com/sefaself/statistical-player"
 
 [dependencies]
 anyhow = "1.0.104"
