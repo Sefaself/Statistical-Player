@@ -1,7 +1,7 @@
 //! Bottom transport control bar with fixed-center transport buttons,
 //! truncated now-playing metadata, seek slider, volume/mute control, and time readout.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::{Align, Color32, Layout, Rect, RichText, Slider, Ui, UiBuilder, Vec2, pos2};
 
@@ -16,7 +16,9 @@ use crate::ui::theme::ThemeTokens;
 pub struct ControlBarState {
     pub seek_dragging: bool,
     pub seek_preview_secs: f64,
-    pub last_seek_sent: Option<Instant>,
+    /// Position playback was already at when the current slider gesture began.
+    /// Releasing at this position does not need a Seek, so it is not sent.
+    pub seek_anchor: Option<Duration>,
     pub muted: bool,
     pub pre_mute_volume: f32,
 }
@@ -26,7 +28,7 @@ impl Default for ControlBarState {
         Self {
             seek_dragging: false,
             seek_preview_secs: 0.0,
-            last_seek_sent: None,
+            seek_anchor: None,
             muted: false,
             pre_mute_volume: 1.0,
         }
@@ -38,6 +40,25 @@ fn format_time(d: Duration) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins}:{secs:02}")
+}
+
+/// Decides whether ending a seek-slider gesture should send one `Seek`.
+///
+/// `dragging` is true when a press or drag just ended. egui's slider senses
+/// drags only, so even a plain click starts and ends a drag. `last_sent` is the
+/// position playback was already at when the gesture began; `released` is the
+/// slider position when the pointer went up. `None` means "send nothing", which
+/// covers clicks on the playhead and dragging away and back to the start.
+fn seek_on_release(
+    dragging: bool,
+    last_sent: Option<Duration>,
+    released: Duration,
+) -> Option<Duration> {
+    if !dragging || last_sent == Some(released) {
+        None
+    } else {
+        Some(released)
+    }
 }
 
 /// Formats the codec/bit-depth/bitrate line for a track.
@@ -379,40 +400,76 @@ pub fn show_control_bar(
 
         if seek_resp.drag_started() {
             state.seek_dragging = true;
+            // Remember where playback already was before the gesture changed the slider.
+            state.seek_anchor = Some(Duration::from_secs_f64(
+                current_pos_secs.clamp(0.0, max_secs),
+            ));
             state.seek_preview_secs = slider_val;
         }
 
         if seek_resp.dragged() {
+            // Preview only: playback keeps going from the old position until release.
             state.seek_dragging = true;
             state.seek_preview_secs = slider_val;
-
-            let should_send = state
-                .last_seek_sent
-                .map(|t| t.elapsed() >= Duration::from_millis(100))
-                .unwrap_or(true);
-            if should_send {
-                let _ = player.send(PlayerCommand::Seek(Duration::from_secs_f64(slider_val)));
-                state.last_seek_sent = Some(Instant::now());
-            }
         } else if seek_resp.drag_stopped() {
+            let was_dragging = state.seek_dragging;
             state.seek_dragging = false;
             state.seek_preview_secs = slider_val;
-            let _ = player.send(PlayerCommand::Seek(Duration::from_secs_f64(slider_val)));
-            state.last_seek_sent = Some(Instant::now());
+
+            let released = Duration::from_secs_f64(slider_val);
+            let target = seek_on_release(was_dragging, state.seek_anchor.take(), released);
+            if let Some(target) = target {
+                let _ = player.send(PlayerCommand::Seek(target));
+            }
         } else if seek_resp.changed() {
-            // Single click jump on the slider track
-            state.seek_preview_secs = slider_val;
+            // Keyboard or accessibility adjustment: one seek per change.
             let _ = player.send(PlayerCommand::Seek(Duration::from_secs_f64(slider_val)));
-            state.last_seek_sent = Some(Instant::now());
         }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_track_line;
+    use super::{format_track_line, seek_on_release};
     use crate::core::TrackItem;
     use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    #[test]
+    fn click_sends_one_seek() {
+        // A plain click on the track is a drag that starts and ends on the same frame sequence.
+        assert_eq!(seek_on_release(true, None, secs(42.0)), Some(secs(42.0)));
+    }
+
+    #[test]
+    fn drag_then_release_sends_one_seek() {
+        // Gesture began while playback was at 10 s; released at 55 s.
+        assert_eq!(
+            seek_on_release(true, Some(secs(10.0)), secs(55.0)),
+            Some(secs(55.0))
+        );
+    }
+
+    #[test]
+    fn no_movement_sends_nothing() {
+        // Released exactly where playback already was (e.g. clicking the playhead).
+        assert_eq!(seek_on_release(true, Some(secs(30.0)), secs(30.0)), None);
+    }
+
+    #[test]
+    fn drag_back_to_start_position_sends_nothing() {
+        // Dragged away and back to the position the gesture started from.
+        assert_eq!(seek_on_release(true, Some(secs(10.0)), secs(10.0)), None);
+    }
+
+    #[test]
+    fn release_without_drag_sends_nothing() {
+        assert_eq!(seek_on_release(false, None, secs(20.0)), None);
+    }
 
     #[test]
     fn test_format_track_line() {
