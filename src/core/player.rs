@@ -7,10 +7,16 @@
 //! - Publishes immutable `PlayerSnapshot` with a monotonic version number.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio::{AudioCommand, AudioEvent, AudioThread};
 use crate::core::types::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, TrackItem};
+
+/// Minimum spacing between UI wakes that are caused only by a position update.
+///
+/// The core still publishes a snapshot every 50 ms while playing, but the UI is
+/// redrawn at most four times a second unless the displayed whole second changed.
+const POSITION_WAKE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Handle for communicating with the player core thread.
 pub struct PlayerHandle {
@@ -99,6 +105,8 @@ struct CoreState {
     error_message: Option<String>,
     version: u64,
     last_published: Option<PlayerSnapshot>,
+    /// When the UI was last woken. Used to rate-limit position-only wakes.
+    last_ui_wake: Option<Instant>,
 }
 
 impl CoreState {
@@ -128,6 +136,7 @@ impl CoreState {
             error_message: None,
             version: 0,
             last_published: None,
+            last_ui_wake: None,
         }
     }
 
@@ -394,23 +403,23 @@ impl CoreState {
             error_message: self.error_message.clone(),
         };
 
-        let changed = match &self.last_published {
-            Some(prev) => {
-                prev.state != current_snap.state
-                    || prev.current_index != current_snap.current_index
-                    || prev.position.as_millis() != current_snap.position.as_millis()
-                    || (prev.volume - current_snap.volume).abs() > 1e-4
-                    || (prev.speed - current_snap.speed).abs() > 1e-4
-                    || prev.repeat_mode != current_snap.repeat_mode
-                    || prev.format_line != current_snap.format_line
-                    || prev.status_message != current_snap.status_message
-                    || prev.error_message != current_snap.error_message
-                    || prev.queue != current_snap.queue
-            }
-            None => true,
-        };
+        let change = snapshot_change(self.last_published.as_ref(), &current_snap);
 
-        if changed {
+        if change != SnapshotChange::None {
+            let previous_position = self
+                .last_published
+                .as_ref()
+                .map(|prev| prev.position)
+                .unwrap_or(Duration::ZERO);
+            let now = Instant::now();
+            let wake = should_wake_ui(
+                change,
+                now,
+                self.last_ui_wake,
+                previous_position,
+                current_snap.position,
+            );
+
             self.version = self.version.wrapping_add(1);
             let snap = Arc::new(PlayerSnapshot {
                 version: self.version,
@@ -418,7 +427,73 @@ impl CoreState {
             });
             *self.snapshot_slot.lock().unwrap() = Arc::clone(&snap);
             self.last_published = Some((*snap).clone());
-            (self.wake_ui)();
+
+            if wake {
+                self.last_ui_wake = Some(now);
+                (self.wake_ui)();
+            }
+        }
+    }
+}
+
+/// How the current snapshot differs from the last one that was published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotChange {
+    /// Nothing the UI draws has changed.
+    None,
+    /// Only the playback position changed.
+    PositionOnly,
+    /// Something other than the position changed (state, track, queue, volume, ...).
+    Other,
+}
+
+/// Classifies the change between the last published snapshot and the new one.
+fn snapshot_change(previous: Option<&PlayerSnapshot>, current: &PlayerSnapshot) -> SnapshotChange {
+    let Some(previous) = previous else {
+        return SnapshotChange::Other;
+    };
+
+    let other_changed = previous.state != current.state
+        || previous.current_index != current.current_index
+        || previous.duration != current.duration
+        || (previous.volume - current.volume).abs() > 1e-4
+        || (previous.speed - current.speed).abs() > 1e-4
+        || previous.repeat_mode != current.repeat_mode
+        || previous.format_line != current.format_line
+        || previous.status_message != current.status_message
+        || previous.error_message != current.error_message
+        || previous.queue != current.queue;
+
+    if other_changed {
+        SnapshotChange::Other
+    } else if previous.position.as_millis() != current.position.as_millis() {
+        SnapshotChange::PositionOnly
+    } else {
+        SnapshotChange::None
+    }
+}
+
+/// Decides whether the UI should be repainted for `change`.
+///
+/// Position-only changes wake at most once per `POSITION_WAKE_INTERVAL`, and also
+/// immediately when the displayed whole second changes. Every other change wakes
+/// immediately.
+fn should_wake_ui(
+    change: SnapshotChange,
+    now: Instant,
+    last_wake: Option<Instant>,
+    previous_position: Duration,
+    current_position: Duration,
+) -> bool {
+    match change {
+        SnapshotChange::None => false,
+        SnapshotChange::Other => true,
+        SnapshotChange::PositionOnly => {
+            let Some(last_wake) = last_wake else {
+                return true;
+            };
+            previous_position.as_secs() != current_position.as_secs()
+                || now.saturating_duration_since(last_wake) >= POSITION_WAKE_INTERVAL
         }
     }
 }
@@ -490,5 +565,147 @@ fn run_core_loop(
         state.process_audio_events();
         state.check_track_ended();
         state.publish_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_at(millis: u64) -> PlayerSnapshot {
+        PlayerSnapshot {
+            position: Duration::from_millis(millis),
+            ..PlayerSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn position_only_changes_wake_at_most_twelve_times_in_three_seconds() {
+        let start = Instant::now();
+        let mut last_wake = Some(start);
+        let mut wakes = 0;
+
+        // 60 position updates, one every 50 ms (the core loop while playing).
+        for step in 1..=60 {
+            let now = start + Duration::from_millis(50 * step);
+            let previous = Duration::from_millis(50 * (step - 1));
+            let current = Duration::from_millis(50 * step);
+
+            assert_eq!(
+                snapshot_change(Some(&snapshot_at(50 * (step - 1))), &snapshot_at(50 * step)),
+                SnapshotChange::PositionOnly
+            );
+
+            if should_wake_ui(
+                SnapshotChange::PositionOnly,
+                now,
+                last_wake,
+                previous,
+                current,
+            ) {
+                wakes += 1;
+                last_wake = Some(now);
+            }
+        }
+
+        assert!(
+            wakes <= 12,
+            "position-only changes must wake at most 12 times in 3 s, woke {wakes}"
+        );
+        assert!(
+            wakes >= 10,
+            "position-only changes should wake about four times a second, woke {wakes}"
+        );
+    }
+
+    #[test]
+    fn new_whole_second_wakes_immediately() {
+        let now = Instant::now();
+        let last_wake = now - Duration::from_millis(50);
+
+        assert!(should_wake_ui(
+            SnapshotChange::PositionOnly,
+            now,
+            Some(last_wake),
+            Duration::from_millis(980),
+            Duration::from_millis(1000),
+        ));
+    }
+
+    #[test]
+    fn position_within_the_same_second_waits_for_the_interval() {
+        let now = Instant::now();
+        let previous = Duration::from_millis(100);
+        let current = Duration::from_millis(150);
+
+        // Only 50 ms since the last wake: do not repaint.
+        assert!(!should_wake_ui(
+            SnapshotChange::PositionOnly,
+            now,
+            Some(now - Duration::from_millis(50)),
+            previous,
+            current,
+        ));
+
+        // 250 ms since the last wake: repaint.
+        assert!(should_wake_ui(
+            SnapshotChange::PositionOnly,
+            now,
+            Some(now - Duration::from_millis(250)),
+            previous,
+            current,
+        ));
+    }
+
+    #[test]
+    fn state_track_and_other_changes_wake_immediately() {
+        let previous = snapshot_at(100);
+        let now = Instant::now();
+        // Even a wake 1 ms ago must not suppress a non-position change.
+        let last_wake = now - Duration::from_millis(1);
+
+        let mut paused = previous.clone();
+        paused.state = PlaybackState::Paused;
+        assert_eq!(
+            snapshot_change(Some(&previous), &paused),
+            SnapshotChange::Other
+        );
+        assert!(should_wake_ui(
+            SnapshotChange::Other,
+            now,
+            Some(last_wake),
+            previous.position,
+            paused.position,
+        ));
+
+        let mut next_track = previous.clone();
+        next_track.current_index = Some(2);
+        assert_eq!(
+            snapshot_change(Some(&previous), &next_track),
+            SnapshotChange::Other
+        );
+        assert!(should_wake_ui(
+            SnapshotChange::Other,
+            now,
+            Some(last_wake),
+            previous.position,
+            next_track.position,
+        ));
+    }
+
+    #[test]
+    fn identical_snapshots_do_not_wake() {
+        let previous = snapshot_at(100);
+        assert_eq!(
+            snapshot_change(Some(&previous), &previous),
+            SnapshotChange::None
+        );
+        assert!(!should_wake_ui(
+            SnapshotChange::None,
+            Instant::now(),
+            None,
+            previous.position,
+            previous.position,
+        ));
     }
 }
