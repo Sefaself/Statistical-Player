@@ -298,3 +298,51 @@ fn test_audio_thread_status_device_rate_and_buffer_fill() {
     assert!(fill_after_drain <= 100);
     assert_eq!(audio.status().device_sample_rate(), 48000);
 }
+
+#[test]
+fn test_audio_thread_paused_callbacks_are_not_underruns() {
+    let (audio, null_sink) =
+        AudioThread::spawn_null(44100).expect("Failed to spawn null audio thread");
+
+    audio
+        .send(AudioCommand::Load {
+            path: fixture_flac(),
+            generation: 1,
+            start: Duration::ZERO,
+            autoplay: true,
+        })
+        .expect("Failed to send Load");
+
+    let event = audio
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Timed out waiting for Loaded");
+    assert!(matches!(event, AudioEvent::Loaded { generation: 1, .. }));
+
+    audio
+        .send(AudioCommand::Pause)
+        .expect("Failed to send Pause");
+
+    // Wait until the audio thread has handled the Pause.
+    let start = std::time::Instant::now();
+    while !audio.status().paused() {
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "audio thread did not handle Pause"
+        );
+    }
+
+    // Thousands of callbacks while paused: the ring buffer drains to silence,
+    // but none of those frames are starvation.
+    let mut buf = vec![0.0_f32; 1024 * 2];
+    for _ in 0..600 {
+        null_sink.step_into(&mut buf);
+    }
+
+    assert_eq!(
+        audio.status().underruns(),
+        0,
+        "paused callbacks counted as underruns"
+    );
+}
