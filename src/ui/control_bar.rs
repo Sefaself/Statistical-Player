@@ -143,8 +143,8 @@ pub fn show_control_bar(
     let gap = 8.0_f32;
     let center_w = 246.0_f32;
     let right_w = 205.0_f32;
-    let control_size = Vec2::new(30.0, 28.0);
-    let icon_size = 16.0_f32;
+    let control_size = Vec2::new(35.0, 35.0);
+    let icon_size = 18.0_f32;
 
     let slider_rail_bg = if ui.visuals().dark_mode {
         Color32::from_rgb(0x3c, 0x3c, 0x3c)
@@ -382,7 +382,7 @@ pub fn show_control_bar(
         if icons::icon_button(
             &mut right_ui,
             mute_icon,
-            Vec2::new(28.0, control_size.y),
+            control_size,
             icon_size,
             mute_color,
             mute_tip,
