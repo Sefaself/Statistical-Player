@@ -325,3 +325,200 @@ fn test_fade_in_waits_for_new_audio_after_seek_gap() {
         "Fade-in should reach full gain after 10 ms, last sample = {last_new_sample}"
     );
 }
+
+fn write_underrun_track(name: &str, duration_secs: f32) -> PathBuf {
+    let tmp = std::env::temp_dir().join("stat_player_underrun_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let path = tmp.join(name);
+    write_wav_pcm16(&path, 44100, duration_secs, 440.0, 0.5);
+    path
+}
+
+fn capacity_frames_44k() -> usize {
+    statistical_player::audio::engine::ring_buffer_capacity(44100) / 2
+}
+
+#[test]
+fn test_no_underruns_while_paused_for_a_minute() {
+    let wav = write_underrun_track("paused.wav", 10.0);
+    let (mut engine, sink) = AudioEngine::new_null(44100);
+    engine.load_file(&wav).expect("load");
+    engine.play().expect("play");
+
+    engine.pause().expect("pause");
+    let mut buf = vec![0.0_f32; 1024 * 2];
+    // ~60 s of callbacks at 44.1 kHz.
+    for _ in 0..2580 {
+        sink.step_into(&mut buf);
+    }
+
+    assert_eq!(
+        engine.buffered_frames(),
+        0,
+        "paused audio should be drained"
+    );
+    assert_eq!(
+        engine.underruns(),
+        0,
+        "paused callbacks counted as underruns"
+    );
+}
+
+#[test]
+fn test_no_underruns_while_stopped() {
+    let wav = write_underrun_track("stopped.wav", 10.0);
+    let (mut engine, sink) = AudioEngine::new_null(44100);
+    engine.load_file(&wav).expect("load");
+    engine.play().expect("play");
+
+    let mut buf = vec![0.0_f32; 1024 * 2];
+    sink.step_into(&mut buf);
+
+    // AudioCommand::Stop does pause + flush.
+    engine.pause().expect("pause");
+    engine.flush();
+
+    for _ in 0..120 {
+        sink.step_into(&mut buf);
+    }
+    assert_eq!(
+        engine.underruns(),
+        0,
+        "stopped callbacks counted as underruns"
+    );
+}
+
+#[test]
+fn test_no_underruns_normal_playback_to_end() {
+    let wav = write_underrun_track("to_end.wav", 1.0);
+    let (mut engine, sink) = AudioEngine::new_null(44100);
+    engine.load_file(&wav).expect("load");
+    engine.play().expect("play");
+
+    while !engine.is_track_ended() {
+        engine.fill_buffer();
+        sink.step(1024);
+    }
+
+    assert_eq!(
+        engine.underruns(),
+        0,
+        "normal playback (including the drain tail) counted as underruns"
+    );
+}
+
+#[test]
+fn test_no_underruns_after_seek_and_track_change() {
+    let a = write_underrun_track("seek_a.wav", 10.0);
+    let b = write_underrun_track("seek_b.wav", 10.0);
+    let (mut engine, sink) = AudioEngine::new_null(44100);
+    let mut buf = vec![0.0_f32; 4096 * 2];
+
+    engine.load_file(&a).expect("load a");
+    engine.play().expect("play");
+    sink.step_into(&mut buf);
+
+    engine
+        .seek(Duration::from_secs(3))
+        .expect("seek while playing");
+    for _ in 0..20 {
+        // Mirror the audio thread: render, then refill once there is free space.
+        sink.step_into(&mut buf);
+        engine.fill_buffer();
+    }
+    assert_eq!(
+        engine.underruns(),
+        0,
+        "seek while playing counted as an underrun"
+    );
+
+    engine.load_file(&b).expect("load b (track change)");
+    for _ in 0..20 {
+        sink.step_into(&mut buf);
+        engine.fill_buffer();
+    }
+    assert_eq!(engine.underruns(), 0, "track change counted as an underrun");
+
+    engine.pause().expect("pause");
+    engine
+        .seek(Duration::from_secs(2))
+        .expect("seek while paused");
+    for _ in 0..20 {
+        // Drains the whole post-flush buffer while paused.
+        sink.step_into(&mut buf);
+    }
+    assert_eq!(
+        engine.underruns(),
+        0,
+        "seek while paused counted as an underrun"
+    );
+}
+
+#[test]
+fn test_underruns_count_once_per_starvation_episode() {
+    let wav = write_underrun_track("episode.wav", 10.0);
+    let (mut engine, sink) = AudioEngine::new_null(44100);
+    let capacity_frames = capacity_frames_44k();
+
+    engine.load_file(&wav).expect("load");
+    engine.play().expect("play");
+
+    // Drain the whole ring buffer while the decoder is not refilling it.
+    sink.step(capacity_frames + 2048);
+    assert_eq!(
+        engine.underruns(),
+        1,
+        "one starvation episode must count exactly once"
+    );
+    sink.step(2048);
+    assert_eq!(
+        engine.underruns(),
+        1,
+        "the same starvation episode must not count again"
+    );
+
+    // The decoder recovers: the next real frame ends the episode.
+    engine.fill_buffer();
+    sink.step(1024);
+    assert_eq!(engine.underruns(), 1);
+
+    // A second starvation is a second episode.
+    sink.step(capacity_frames + 2048);
+    assert_eq!(
+        engine.underruns(),
+        2,
+        "two starvation episodes must count twice"
+    );
+}
+
+#[test]
+fn test_resume_after_pause_counts_one_starvation() {
+    let wav = write_underrun_track("resume.wav", 10.0);
+    let (mut engine, sink) = AudioEngine::new_null(44100);
+
+    engine.load_file(&wav).expect("load");
+    engine.play().expect("play");
+    engine.pause().expect("pause");
+
+    // Pause for a minute: the buffer drains, but it is not a starvation episode.
+    let mut buf = vec![0.0_f32; 1024 * 2];
+    for _ in 0..2580 {
+        sink.step_into(&mut buf);
+    }
+    assert_eq!(
+        engine.underruns(),
+        0,
+        "paused callbacks counted as underruns"
+    );
+
+    // Resume with an empty buffer and no refill yet: exactly one real episode.
+    engine.play().expect("resume");
+    sink.step(1024);
+    assert_eq!(
+        engine.underruns(),
+        1,
+        "starvation right after resume must count exactly once"
+    );
+    sink.step(1024);
+    assert_eq!(engine.underruns(), 1, "one episode must count exactly once");
+}

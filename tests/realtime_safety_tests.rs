@@ -33,6 +33,7 @@ fn test_audio_callback_zero_allocations() {
     let (mut producer, mut consumer) = rtrb::RingBuffer::new(2048);
     let shared = CallbackShared::default();
     let mut current_gain = 1.0_f32;
+    let mut dry = false;
     let ramp_rate = 0.002_f32;
 
     // Pre-fill ring buffer with 512 stereo samples
@@ -50,6 +51,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
 
@@ -67,6 +69,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
     let f32_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -81,6 +84,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
     let underrun_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -99,6 +103,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
     let i16_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -117,6 +122,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
     let i32_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -139,6 +145,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
     let discard_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -158,6 +165,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut current_gain,
+        &mut dry,
         ramp_rate,
     );
     let drain_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -182,6 +190,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut gain,
+        &mut dry,
         ramp_rate,
     );
     render_callback_f32(
@@ -189,6 +198,7 @@ fn test_audio_callback_zero_allocations() {
         &mut consumer,
         &shared,
         &mut gain,
+        &mut dry,
         ramp_rate,
     );
     let fade_allocs = ALLOC_COUNT.load(Ordering::SeqCst);

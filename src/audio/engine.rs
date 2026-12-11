@@ -205,6 +205,7 @@ impl AudioEngine {
                 self.frames_written += (read / 2) as u64;
             }
 
+            self.arm_underruns_if_playing();
             return !self.is_track_ended();
         }
 
@@ -400,7 +401,26 @@ impl AudioEngine {
             break;
         }
 
+        self.arm_underruns_if_playing();
         !self.is_track_ended()
+    }
+
+    /// Arms underrun counting once audio is actually flowing again.
+    ///
+    /// Called at the end of `fill_buffer`, after the ring buffer has been refilled.
+    /// While paused we stay disarmed so the callback's drain does not count, and we
+    /// wait until the callback has consumed past the flush discard target so the
+    /// refill gap right after a seek/load is not reported as starvation.
+    fn arm_underruns_if_playing(&self) {
+        if self.flush_discard_complete() && !self.shared.paused.load(Ordering::Relaxed) {
+            self.shared.underrun_armed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// True once the callback has consumed past the last flush discard target.
+    fn flush_discard_complete(&self) -> bool {
+        self.shared.frames_consumed.load(Ordering::Relaxed)
+            >= self.shared.discard_target.load(Ordering::Relaxed)
     }
 
     /// Checks if the entire track has finished playing out through the sink.
@@ -459,6 +479,8 @@ impl AudioEngine {
 
     /// Flushes currently buffered audio and signals the audio callback to discard old samples.
     pub fn flush(&mut self) {
+        // A dry callback during the refill that follows is not a real underrun.
+        self.shared.underrun_armed.store(false, Ordering::Relaxed);
         // Publish discard target so the callback drops any buffered unplayed samples
         self.shared
             .discard_target
@@ -484,10 +506,18 @@ impl AudioEngine {
     }
 
     pub fn play(&mut self) -> Result<()> {
-        self.sink.play()
+        self.sink.play()?;
+        // Resuming: the buffer was filled before the pause, so a dry callback
+        // from here on is a real starvation episode (e.g. a spun-down disk).
+        // After a flush, wait until the callback has discarded the old audio.
+        if self.current_source.is_some() && self.flush_discard_complete() {
+            self.shared.underrun_armed.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub fn pause(&mut self) -> Result<()> {
+        self.shared.underrun_armed.store(false, Ordering::Relaxed);
         self.sink.pause()
     }
 

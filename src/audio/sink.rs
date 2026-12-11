@@ -33,6 +33,10 @@ pub struct CallbackShared {
     pub volume_target_bits: AtomicU32,
     /// Counter of underrun occurrences.
     pub underruns: AtomicU64,
+    /// Whether a dry callback frame counts as a real starvation episode.
+    /// The audio thread sets this once audio has been refilled after the last
+    /// flush/load/seek, and clears it on flush, pause and stop.
+    pub underrun_armed: AtomicBool,
     /// Peak amplitude of Left channel in current block (f32 bits).
     pub peak_l_bits: AtomicU32,
     /// Peak amplitude of Right channel in current block (f32 bits).
@@ -50,6 +54,7 @@ impl Default for CallbackShared {
             end_of_audio_frame: AtomicU64::new(u64::MAX),
             volume_target_bits: AtomicU32::new(1.0_f32.to_bits()),
             underruns: AtomicU64::new(0),
+            underrun_armed: AtomicBool::new(false),
             peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
             paused: AtomicBool::new(false),
@@ -117,6 +122,8 @@ impl CpalSink {
 
         // Internal volume state inside callback to ramp smoothly over FADE_OUT_MS / FADE_IN_MS
         let mut current_gain = shared.volume_gain();
+        // Whether the callback is currently starved (used to count one underrun per episode).
+        let mut dry = false;
         let ramp_rate = 1.0 / (sample_rate as f32 * (FADE_OUT_MS / 1000.0));
 
         let err_fn = move |_err| {
@@ -132,6 +139,7 @@ impl CpalSink {
                         &mut consumer,
                         &shared_cb,
                         &mut current_gain,
+                        &mut dry,
                         ramp_rate,
                     );
                 },
@@ -146,6 +154,7 @@ impl CpalSink {
                         &mut consumer,
                         &shared_cb,
                         &mut current_gain,
+                        &mut dry,
                         ramp_rate,
                     );
                 },
@@ -160,6 +169,7 @@ impl CpalSink {
                         &mut consumer,
                         &shared_cb,
                         &mut current_gain,
+                        &mut dry,
                         ramp_rate,
                     );
                 },
@@ -258,12 +268,14 @@ fn next_output_frame(
     drain_frames_rendered: &mut u64,
     end_of_audio: u64,
     initial_drain: u64,
+    dry: &mut bool,
 ) -> (f32, f32) {
     // 1. If a flush is pending, fade out old audio before discarding the remainder
     if *current_consumed < discard_target {
         if *current_gain > 0.0 {
             if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
                 *current_consumed += 1;
+                *dry = false;
                 *current_gain = (*current_gain - ramp_rate).max(0.0);
                 let out_l = l * *current_gain;
                 let out_r = r * *current_gain;
@@ -285,6 +297,7 @@ fn next_output_frame(
     // 2. Normal playback (including fade-in from 0.0 after flush or resume, and fade-out on pause)
     if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
         *current_consumed += 1;
+        *dry = false;
         // Ramp only while real audio is playing. After a seek the ring buffer can be
         // empty for a few milliseconds while the decoder refills; ramping during that
         // silence would reach full gain before the first new sample and click.
@@ -297,7 +310,18 @@ fn next_output_frame(
     } else {
         let current_frame = *current_consumed + initial_drain + *drain_frames_rendered;
         if current_frame < end_of_audio {
-            shared.underruns.fetch_add(1, Ordering::Relaxed);
+            // One underrun per starvation episode: only the first dry frame of an
+            // episode counts. Paused/stopped/refilling states are not episodes.
+            if shared.underrun_armed.load(Ordering::Relaxed)
+                && !shared.paused.load(Ordering::Relaxed)
+            {
+                if !*dry {
+                    shared.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                *dry = true;
+            } else {
+                *dry = false;
+            }
         } else {
             *drain_frames_rendered += 1;
         }
@@ -311,6 +335,7 @@ fn render_callback_impl<T, F>(
     consumer: &mut rtrb::Consumer<f32>,
     shared: &CallbackShared,
     current_gain: &mut f32,
+    dry: &mut bool,
     ramp_rate: f32,
     convert: F,
 ) where
@@ -343,6 +368,7 @@ fn render_callback_impl<T, F>(
             &mut drain_frames_rendered,
             end_of_audio,
             initial_drain,
+            dry,
         );
 
         let abs_l = out_l.abs();
@@ -381,9 +407,10 @@ pub fn render_callback_f32(
     consumer: &mut rtrb::Consumer<f32>,
     shared: &CallbackShared,
     current_gain: &mut f32,
+    dry: &mut bool,
     ramp_rate: f32,
 ) {
-    render_callback_impl(data, consumer, shared, current_gain, ramp_rate, |s| s);
+    render_callback_impl(data, consumer, shared, current_gain, dry, ramp_rate, |s| s);
 }
 
 /// Real-time audio render callback for `i16` buffers.
@@ -393,9 +420,10 @@ pub fn render_callback_i16(
     consumer: &mut rtrb::Consumer<f32>,
     shared: &CallbackShared,
     current_gain: &mut f32,
+    dry: &mut bool,
     ramp_rate: f32,
 ) {
-    render_callback_impl(data, consumer, shared, current_gain, ramp_rate, |s| {
+    render_callback_impl(data, consumer, shared, current_gain, dry, ramp_rate, |s| {
         (s * 32767.0).clamp(-32768.0, 32767.0) as i16
     });
 }
@@ -407,9 +435,10 @@ pub fn render_callback_i32(
     consumer: &mut rtrb::Consumer<f32>,
     shared: &CallbackShared,
     current_gain: &mut f32,
+    dry: &mut bool,
     ramp_rate: f32,
 ) {
-    render_callback_impl(data, consumer, shared, current_gain, ramp_rate, |s| {
+    render_callback_impl(data, consumer, shared, current_gain, dry, ramp_rate, |s| {
         (s * 2147483647.0).clamp(-2147483648.0, 2147483647.0) as i32
     });
 }
@@ -421,6 +450,8 @@ pub struct NullSink {
     consumer: std::sync::Mutex<Option<rtrb::Consumer<f32>>>,
     shared: Arc<CallbackShared>,
     current_gain: std::sync::Mutex<f32>,
+    /// Whether the last rendered frame was dry (one underrun per episode).
+    dry: std::sync::Mutex<bool>,
 }
 
 impl NullSink {
@@ -436,6 +467,7 @@ impl NullSink {
             consumer: std::sync::Mutex::new(Some(consumer)),
             shared,
             current_gain: std::sync::Mutex::new(initial_gain),
+            dry: std::sync::Mutex::new(false),
         }
     }
 
@@ -447,8 +479,9 @@ impl NullSink {
             return 0;
         };
         let mut gain = self.current_gain.lock().unwrap();
+        let mut dry = self.dry.lock().unwrap();
         let ramp_rate = 1.0 / (self.sample_rate as f32 * (FADE_OUT_MS / 1000.0));
-        render_callback_f32(data, consumer, &self.shared, &mut gain, ramp_rate);
+        render_callback_f32(data, consumer, &self.shared, &mut gain, &mut dry, ramp_rate);
         data.len() / 2
     }
 
@@ -460,6 +493,7 @@ impl NullSink {
         };
 
         drain_discard(consumer, &self.shared);
+        let mut dry = self.dry.lock().unwrap();
 
         let mut consumed = 0;
         let mut drained = 0;
@@ -475,11 +509,21 @@ impl NullSink {
             if let (Ok(l), Ok(r)) = (l, r) {
                 block_peak_l = block_peak_l.max(l.abs());
                 block_peak_r = block_peak_r.max(r.abs());
+                *dry = false;
                 consumed += 1;
             } else {
                 let current_frame = initial_consumed + initial_drain + (consumed + drained) as u64;
                 if current_frame < end_of_audio {
-                    self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+                    if self.shared.underrun_armed.load(Ordering::Relaxed)
+                        && !self.shared.paused.load(Ordering::Relaxed)
+                    {
+                        if !*dry {
+                            self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+                        }
+                        *dry = true;
+                    } else {
+                        *dry = false;
+                    }
                     break;
                 } else {
                     drained += 1;
