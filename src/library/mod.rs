@@ -5,6 +5,7 @@ pub mod audit;
 pub mod db;
 pub mod loader;
 pub mod scanner;
+pub mod store;
 
 pub use audit::{AuditReport, FileAuditResult, FileAuditStatus, audit_single_file, run_audit};
 pub use loader::{LoaderEvent, load_folder, natural_cmp, sort_tracks};

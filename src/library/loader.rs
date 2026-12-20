@@ -13,7 +13,7 @@ use crossbeam_channel::{RecvTimeoutError, Sender};
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::core::TrackItem;
@@ -75,7 +75,15 @@ fn codec_label(file_type: FileType, path: &Path) -> String {
     }
 }
 
-fn read_track_item(id: u64, path: &Path) -> Result<TrackItem, ()> {
+/// Tag fields read from a single audio file for library persistence and queue loading.
+pub(crate) struct ScannedTrackTags {
+    pub track: TrackItem,
+    pub album_artist: Option<String>,
+    pub raw_album: Option<String>,
+}
+
+/// Reads audio properties and tags from `path` using `lofty`.
+pub(crate) fn read_track_tags(path: &Path) -> Result<ScannedTrackTags, ()> {
     let parse_opts = ParseOptions::new().read_cover_art(false);
     let tagged = match Probe::open(path).and_then(|p| p.options(parse_opts).read()) {
         Ok(t) => t,
@@ -107,10 +115,18 @@ fn read_track_item(id: u64, path: &Path) -> Result<TrackItem, ()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Unknown Artist".to_string());
 
-    let album = tag
+    let album_artist = tag
+        .and_then(|t| t.get_string(ItemKey::AlbumArtist))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let raw_album = tag
         .and_then(|t| t.album())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+
+    let album = raw_album
+        .clone()
         .unwrap_or_else(|| "Unknown Album".to_string());
 
     let track_no = tag.and_then(|t| t.track());
@@ -124,22 +140,33 @@ fn read_track_item(id: u64, path: &Path) -> Result<TrackItem, ()> {
     let bitrate_kbps = props.audio_bitrate();
     let codec = codec_label(tagged.file_type(), path);
 
-    Ok(TrackItem {
-        id,
-        path: path.to_path_buf(),
-        track_no,
-        disc_no,
-        title,
-        artist,
-        album,
-        year,
-        duration,
-        play_count: 0,
-        codec,
-        sample_rate,
-        bit_depth,
-        channels,
-        bitrate_kbps,
+    Ok(ScannedTrackTags {
+        track: TrackItem {
+            id: 0,
+            path: path.to_path_buf(),
+            track_no,
+            disc_no,
+            title,
+            artist,
+            album,
+            year,
+            duration,
+            play_count: 0,
+            codec,
+            sample_rate,
+            bit_depth,
+            channels,
+            bitrate_kbps,
+        },
+        album_artist,
+        raw_album,
+    })
+}
+
+fn read_track_item(id: u64, path: &Path) -> Result<TrackItem, ()> {
+    read_track_tags(path).map(|mut scanned| {
+        scanned.track.id = id;
+        scanned.track
     })
 }
 
