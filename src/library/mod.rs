@@ -1,5 +1,6 @@
 //! Library management: folder scanner, metadata tagger, SQLite database, cover cache, and audit tool.
 
+pub mod album_rules;
 pub mod audit;
 pub mod db;
 pub mod loader;

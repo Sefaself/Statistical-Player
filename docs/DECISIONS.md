@@ -26,6 +26,7 @@ This file records key technical choices, library additions, and justifications a
 | `egui_extras` | Virtualized table (`TableBuilder`) for large track queues | Core `egui` does not include a virtualized multi-column table widget | Official companion crate for `egui`, required to render 2,670+ rows at 24px smoothly | Phase 1 |
 | `rfd` | Native OS folder picker dialog (`FileDialog::pick_folder`) | `std` and `egui` have no native OS file/folder dialog | Lightweight pure-Rust / native COM-backed dialog crate; invoked off the UI thread | Phase 1 |
 | `rusqlite` | Embedded SQLite database (`bundled` feature) | `std` has no SQLite or relational storage | Mature Rust SQLite wrapper; `bundled` compiles SQLite in so no system lib is needed | Phase 2 |
+| `unicode-normalization` | Unicode NFC normalization for tag comparison and filename sort keys | `std` has no Unicode canonical normalization tables or NFC iterator | Standard pure-Rust Unicode crate; required so macOS NFD filenames/tags match NFC | Phase 2 |
 
 ## Architecture Decisions
 
