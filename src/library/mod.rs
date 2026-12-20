@@ -5,6 +5,7 @@ pub mod art;
 pub mod audit;
 pub mod db;
 pub mod loader;
+pub mod query;
 pub mod scanner;
 pub mod store;
 
