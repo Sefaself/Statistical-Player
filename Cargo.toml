@@ -15,6 +15,7 @@ directories = "6.0.0"
 eframe = "0.37.0"
 egui = "0.37.0"
 egui_extras = "0.37.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.25.4"
 rfd = "0.17"
 rtrb = "0.4.0"
