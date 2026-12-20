@@ -594,9 +594,14 @@ mod tests {
             )
             .unwrap();
 
-        // Insert a track_stats row to verify it survives rescans and missing marks.
+        // Insert track_stats and play_events rows to verify both survive rescans and missing marks.
         conn.execute(
             "INSERT INTO track_stats (track_id, play_count, imported_base) VALUES (?1, 7, 5)",
+            [t1_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO play_events (track_id, played_at, listened_ms, duration_ms) VALUES (?1, 1700000000000, 120000, 200000)",
             [t1_id],
         )
         .unwrap();
@@ -635,6 +640,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(play_count, 7);
+
+        let event_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM play_events WHERE track_id = ?1",
+                [t1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1);
 
         // 4. Adding a file adds one row and preserves existing track id.
         let t3 = album_dir.join("03.ogg");

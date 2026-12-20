@@ -292,4 +292,24 @@ mod tests {
         assert_eq!(res.albums.len(), 1);
         assert_eq!(res.albums[0].dir, valid_album);
     }
+
+    #[test]
+    fn mixed_case_extensions_are_collected() {
+        let root = TestDir::new("mixed_case");
+        let album = root.path.join("Mixed");
+
+        touch(&album.join("01.Mp3"));
+        touch(&album.join("02.m4A"));
+        touch(&album.join("03.FlAc"));
+        touch(&album.join("04.WaV"));
+        touch(&album.join("05.OgG"));
+        touch(&album.join("FoLdEr.PnG"));
+        touch(&album.join("01.LrC"));
+
+        let res = walk_roots(std::slice::from_ref(&root.path));
+        assert_eq!(res.albums.len(), 1);
+        assert_eq!(res.albums[0].audio_files.len(), 5);
+        assert_eq!(res.albums[0].cover_files.len(), 1);
+        assert_eq!(res.albums[0].lrc_files.len(), 1);
+    }
 }
