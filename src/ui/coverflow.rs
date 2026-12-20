@@ -13,7 +13,7 @@ use egui::{
 use image::ImageReader;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const COVERFLOW_HEIGHT: f32 = 250.0;
 const CONTAINER_RADIUS: f32 = 16.0;
@@ -21,7 +21,7 @@ const CENTER_SLEEVE_SIZE: f32 = 172.0;
 const SIDE_SLEEVE_SIZE: f32 = 136.0;
 const SLEEVE_STEP_X: f32 = 156.0;
 const SLEEVE_RADIUS: f32 = 8.0;
-const ANIM_DURATION: Duration = Duration::from_millis(250);
+const SPRING_OMEGA: f32 = 22.0;
 const PREFETCH_MARGIN: isize = 6;
 const MAX_LRU_TEXTURES: usize = 96;
 const TRACKPAD_STEP_THRESHOLD: f32 = 40.0;
@@ -47,8 +47,8 @@ pub fn accumulate_scroll_step(accum: &mut f32, delta: f32, threshold: f32) -> is
 pub struct CoverflowState {
     target_index: usize,
     visual_pos: f32,
-    anim_start_pos: f32,
-    anim_start_time: Option<Instant>,
+    velocity: f32,
+    last_anim_time: Option<Instant>,
     scroll_accum: f32,
     textures: HashMap<String, (u64, TextureHandle)>,
     lru_tick: u64,
@@ -70,8 +70,8 @@ impl CoverflowState {
         Self {
             target_index: 0,
             visual_pos: 0.0,
-            anim_start_pos: 0.0,
-            anim_start_time: None,
+            velocity: 0.0,
+            last_anim_time: None,
             scroll_accum: 0.0,
             textures: HashMap::new(),
             lru_tick: 0,
@@ -174,28 +174,37 @@ impl CoverflowState {
 
     fn set_target(&mut self, new_target: usize, max_idx: usize) {
         let clamped = new_target.min(max_idx);
-        if clamped != self.target_index || self.anim_start_time.is_some() {
+        if clamped != self.target_index {
             self.target_index = clamped;
-            self.anim_start_pos = self.visual_pos;
-            self.anim_start_time = Some(Instant::now());
+            if self.last_anim_time.is_none() {
+                self.last_anim_time = Some(Instant::now());
+            }
         }
     }
 
     fn update_animation(&mut self, ctx: &egui::Context) {
-        let Some(start) = self.anim_start_time else {
+        let Some(prev) = self.last_anim_time else {
             return;
         };
-        let elapsed = start.elapsed();
-        let t = (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.visual_pos =
-            self.anim_start_pos + (self.target_index as f32 - self.anim_start_pos) * eased;
+        let now = Instant::now();
+        let dt = now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05);
+        self.last_anim_time = Some(now);
 
-        if t < 1.0 {
-            ctx.request_repaint();
+        let target = self.target_index as f32;
+        let x = self.visual_pos - target;
+        let v = self.velocity;
+        let exp = (-SPRING_OMEGA * dt).exp();
+        let next_x = (x + (v + SPRING_OMEGA * x) * dt) * exp;
+        let next_v = (v - (v + SPRING_OMEGA * x) * SPRING_OMEGA * dt) * exp;
+
+        if next_x.abs() < 0.001 && next_v.abs() < 0.01 {
+            self.visual_pos = target;
+            self.velocity = 0.0;
+            self.last_anim_time = None;
         } else {
-            self.visual_pos = self.target_index as f32;
-            self.anim_start_time = None;
+            self.visual_pos = target + next_x;
+            self.velocity = next_v;
+            ctx.request_repaint();
         }
     }
 }
@@ -251,7 +260,8 @@ pub fn show_coverflow(
     if state.target_index > max_idx {
         state.target_index = max_idx;
         state.visual_pos = max_idx as f32;
-        state.anim_start_time = None;
+        state.velocity = 0.0;
+        state.last_anim_time = None;
     }
 
     let mut activate_album_id: Option<i64> = None;
@@ -395,8 +405,9 @@ pub fn show_coverflow(
             state.set_target(side_idx, max_idx);
         }
 
-        // Caption under the center sleeve
-        let selected = &albums[state.target_index];
+        let active_idx = (state.visual_pos.round() as isize).clamp(0, max_idx as isize) as usize;
+        // Caption under the center sleeve (derived from visual_pos)
+        let selected = &albums[active_idx];
         let title_y = sleeve_center_y + CENTER_SLEEVE_SIZE * 0.5 + 14.0;
         painter.text(
             Pos2::new(center_x, title_y),
