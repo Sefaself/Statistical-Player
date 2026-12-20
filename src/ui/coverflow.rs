@@ -272,7 +272,7 @@ pub fn show_coverflow(
         .fill(tokens.panel)
         .corner_radius(CornerRadius::same(CONTAINER_RADIUS as u8))
         .stroke(Stroke::new(1.0, tokens.raised))
-        .inner_margin(egui::Margin::symmetric(12, 10));
+        .inner_margin(egui::Margin::symmetric(0, 10));
 
     frame.show(ui, |ui| {
         let avail_w = ui.available_width();
@@ -432,10 +432,10 @@ pub fn show_coverflow(
                     Stroke::new(1.0, tokens.raised)
                 };
                 clipped_painter.rect_stroke(
-                    rect.shrink(1.0),
+                    rect,
                     CornerRadius::same(SLEEVE_RADIUS as u8),
                     border,
-                    egui::StrokeKind::Inside,
+                    egui::StrokeKind::Outside,
                 );
             }
         });
