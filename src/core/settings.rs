@@ -35,6 +35,7 @@ pub struct Settings {
     /// Battery saver mode for laptops (15 fps cap, paused spectrogram).
     pub battery_saver: bool,
     /// Configured library root paths.
+    #[serde(default)]
     pub library_roots: Vec<PathBuf>,
     /// Last opened folder (remembered in Phase 1 before SQLite library is active).
     pub last_opened_folder: Option<PathBuf>,
@@ -153,5 +154,20 @@ mod tests {
         assert_eq!(decoded.window_height, 680.0);
         assert!(decoded.keep_playing_in_background);
         assert_eq!(decoded.visualizer_fps, 30);
+    }
+
+    #[test]
+    fn old_settings_without_library_roots_deserialize_with_empty_vec() {
+        let old_toml = r#"
+theme = "dark"
+window_width = 1024.0
+window_height = 680.0
+keep_playing_in_background = true
+visualizer_fps = 30
+battery_saver = false
+"#;
+        let decoded: Settings = toml::from_str(old_toml).expect("deserialization failed");
+        assert!(decoded.library_roots.is_empty());
+        assert_eq!(decoded.theme, ThemeSetting::Dark);
     }
 }

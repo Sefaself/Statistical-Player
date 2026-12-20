@@ -2,16 +2,34 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{CentralPanel, RichText, containers::panel::Panel};
 
 use crate::core::{PlayerCommand, PlayerHandle, PlayerSnapshot, Settings, ThemeSetting, TrackItem};
+use crate::library::art::generate_album_thumbnails;
+use crate::library::db::open_default_db;
+use crate::library::query::{AlbumOrder, AlbumRow, load_album_rows};
+use crate::library::store::{ScanProgress, sync_library};
 use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::debug_overlay::DebugOverlayState;
 use crate::ui::queue_table::show_queue_table;
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPickMode {
+    OpenFolder,
+    AddLibraryRoot,
+}
+
+enum LibraryScanEvent {
+    InitialAlbums(Vec<AlbumRow>),
+    Progress(ScanProgress),
+    Done(Vec<AlbumRow>),
+    Failed(String),
+}
 
 pub struct StatisticalPlayerApp {
     settings: Settings,
@@ -23,8 +41,15 @@ pub struct StatisticalPlayerApp {
     is_loading: bool,
     display_core_queue: bool,
     folder_pick_rx: Option<Receiver<Option<PathBuf>>>,
+    folder_pick_mode: Option<FolderPickMode>,
     loader_rx: Option<Receiver<LoaderEvent>>,
     loader_handle: Option<std::thread::JoinHandle<()>>,
+    albums: Vec<AlbumRow>,
+    is_scanning_library: bool,
+    scan_progress: Option<ScanProgress>,
+    scan_rx: Option<Receiver<LibraryScanEvent>>,
+    scan_handle: Option<std::thread::JoinHandle<()>>,
+    window_visible: Arc<AtomicBool>,
 }
 
 impl StatisticalPlayerApp {
@@ -52,9 +77,18 @@ impl StatisticalPlayerApp {
             is_loading: false,
             display_core_queue: false,
             folder_pick_rx: None,
+            folder_pick_mode: None,
             loader_rx: None,
             loader_handle: None,
+            albums: Vec::new(),
+            is_scanning_library: false,
+            scan_progress: None,
+            scan_rx: None,
+            scan_handle: None,
+            window_visible: Arc::new(AtomicBool::new(true)),
         };
+
+        app.start_library_scan(&cc.egui_ctx);
 
         if let Some(folder) = initial_folder {
             app.start_loading_folder(folder, &cc.egui_ctx);
@@ -63,7 +97,7 @@ impl StatisticalPlayerApp {
         app
     }
 
-    fn start_folder_picker(&mut self, ctx: &egui::Context) {
+    fn start_folder_picker(&mut self, mode: FolderPickMode, ctx: &egui::Context) {
         if self.folder_pick_rx.is_some() {
             return;
         }
@@ -78,6 +112,87 @@ impl StatisticalPlayerApp {
             })
             .ok();
         self.folder_pick_rx = Some(rx);
+        self.folder_pick_mode = Some(mode);
+    }
+
+    fn start_library_scan(&mut self, ctx: &egui::Context) {
+        if self.is_scanning_library {
+            return;
+        }
+        let roots = self.settings.library_roots.clone();
+        let (tx, rx) = unbounded();
+        let ctx_clone = ctx.clone();
+        let visible = Arc::clone(&self.window_visible);
+
+        let wake = move || {
+            if visible.load(Ordering::Relaxed) {
+                ctx_clone.request_repaint();
+            }
+        };
+
+        self.is_scanning_library = true;
+        self.scan_progress = None;
+        self.scan_rx = Some(rx);
+
+        let handle = std::thread::Builder::new()
+            .name("library-sync".to_string())
+            .spawn(move || {
+                let mut conn = match open_default_db() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(LibraryScanEvent::Failed(e.to_string()));
+                        wake();
+                        return;
+                    }
+                };
+
+                if let Ok(initial) = load_album_rows(&conn, AlbumOrder::Alphabetical) {
+                    let _ = tx.send(LibraryScanEvent::InitialAlbums(initial));
+                    wake();
+                }
+
+                if !roots.is_empty() {
+                    let tx_prog = tx.clone();
+                    let wake_prog = wake.clone();
+                    if let Err(e) = sync_library(&mut conn, &roots, |p| {
+                        let _ = tx_prog.send(LibraryScanEvent::Progress(p));
+                        wake_prog();
+                    }) {
+                        let _ = tx.send(LibraryScanEvent::Failed(e.to_string()));
+                        wake();
+                        return;
+                    }
+
+                    if let Some(cache_dir) = Settings::cache_dir() {
+                        let missing_ids: Vec<i64> =
+                            match conn.prepare("SELECT id FROM albums WHERE cover_key IS NULL") {
+                                Ok(mut stmt) => stmt
+                                    .query_map([], |row| row.get(0))
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|r| r.ok())
+                                    .collect(),
+                                Err(_) => Vec::new(),
+                            };
+                        if !missing_ids.is_empty() {
+                            let _ = generate_album_thumbnails(&mut conn, &missing_ids, &cache_dir);
+                        }
+                    }
+                }
+
+                match load_album_rows(&conn, AlbumOrder::Alphabetical) {
+                    Ok(albums) => {
+                        let _ = tx.send(LibraryScanEvent::Done(albums));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(LibraryScanEvent::Failed(e.to_string()));
+                    }
+                }
+                wake();
+            })
+            .ok();
+
+        self.scan_handle = handle;
     }
 
     fn start_loading_folder(&mut self, folder: PathBuf, ctx: &egui::Context) {
@@ -120,8 +235,53 @@ impl StatisticalPlayerApp {
             && let Ok(picked_opt) = rx.try_recv()
         {
             self.folder_pick_rx = None;
+            let mode = self.folder_pick_mode.take();
             if let Some(folder) = picked_opt {
-                self.start_loading_folder(folder, ctx);
+                match mode {
+                    Some(FolderPickMode::AddLibraryRoot) => {
+                        if !self.settings.library_roots.contains(&folder) {
+                            self.settings.library_roots.push(folder);
+                            let _ = self.settings.save();
+                        }
+                        self.start_library_scan(ctx);
+                    }
+                    Some(FolderPickMode::OpenFolder) | None => {
+                        self.start_loading_folder(folder, ctx);
+                    }
+                }
+            }
+        }
+
+        // 1b. Poll background library sync events
+        let mut scan_finished = false;
+        if let Some(ref rx) = self.scan_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    LibraryScanEvent::InitialAlbums(albums) => {
+                        self.albums = albums;
+                    }
+                    LibraryScanEvent::Progress(p) => {
+                        self.scan_progress = Some(p);
+                    }
+                    LibraryScanEvent::Done(albums) => {
+                        self.albums = albums;
+                        self.is_scanning_library = false;
+                        self.scan_progress = None;
+                        scan_finished = true;
+                    }
+                    LibraryScanEvent::Failed(err) => {
+                        tracing::warn!("Library scan failed: {err}");
+                        self.is_scanning_library = false;
+                        self.scan_progress = None;
+                        scan_finished = true;
+                    }
+                }
+            }
+        }
+        if scan_finished {
+            self.scan_rx = None;
+            if let Some(h) = self.scan_handle.take() {
+                let _ = h.join();
             }
         }
 
@@ -153,6 +313,8 @@ impl StatisticalPlayerApp {
 impl eframe::App for StatisticalPlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = self.debug_overlay.visible.then(std::time::Instant::now);
+        let is_visible = ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false));
+        self.window_visible.store(is_visible, Ordering::Relaxed);
 
         // Poll loader/picker channels and read latest snapshot (no request_repaint here!)
         self.poll_background_events(ui.ctx());
@@ -198,8 +360,35 @@ impl eframe::App for StatisticalPlayerApp {
                 );
 
                 ui.add_space(12.0);
-                if ui.button("Open folder").clicked() {
-                    self.start_folder_picker(ui.ctx());
+                if ui.button("open folder").clicked() {
+                    self.start_folder_picker(FolderPickMode::OpenFolder, ui.ctx());
+                }
+
+                if ui.button("add folder").clicked() {
+                    self.start_folder_picker(FolderPickMode::AddLibraryRoot, ui.ctx());
+                }
+
+                if ui
+                    .add_enabled(!self.is_scanning_library, egui::Button::new("rescan"))
+                    .clicked()
+                {
+                    self.start_library_scan(ui.ctx());
+                }
+
+                if self.is_scanning_library {
+                    let msg = match self.scan_progress {
+                        Some(p) if p.files_total > 0 => {
+                            format!("scanning {}/{}...", p.files_scanned, p.files_total)
+                        }
+                        _ => "scanning library...".to_string(),
+                    };
+                    ui.label(RichText::new(msg).size(12.0).color(tokens.secondary_text));
+                } else if !self.albums.is_empty() {
+                    ui.label(
+                        RichText::new(format!("{} albums", self.albums.len()))
+                            .size(12.0)
+                            .color(tokens.secondary_text),
+                    );
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

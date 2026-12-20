@@ -6,7 +6,10 @@
 use crate::library::album_rules::{
     AlbumTrackMeta, TrackOrderInput, derive_album_metadata, sort_track_indices,
 };
+use crate::library::art::generate_album_thumbnails;
+use crate::library::db::open_db;
 use crate::library::loader::{ScannedTrackTags, read_track_tags};
+use crate::library::query::{AlbumOrder, AlbumRow, load_album_rows};
 use crate::library::scanner::{WalkedAudioFile, walk_roots};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -502,6 +505,30 @@ pub fn sync_library(
     Ok(summary)
 }
 
+/// Opens `library.db` in `db_dir`, syncs `roots`, generates missing thumbnails
+/// into `cache_dir`, and returns the sorted [`AlbumRow`] snapshot.
+pub fn sync_and_load_albums(
+    db_dir: &Path,
+    cache_dir: &Path,
+    roots: &[PathBuf],
+    progress: impl Fn(ScanProgress),
+) -> Result<Vec<AlbumRow>> {
+    let mut conn = open_db(db_dir)?;
+    sync_library(&mut conn, roots, progress)?;
+
+    let mut stmt = conn.prepare("SELECT id FROM albums WHERE cover_key IS NULL")?;
+    let missing_cover_ids: Vec<i64> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    if !missing_cover_ids.is_empty() {
+        generate_album_thumbnails(&mut conn, &missing_cover_ids, cache_dir)?;
+    }
+
+    load_album_rows(&conn, AlbumOrder::Alphabetical).context("Failed to load album rows")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,5 +743,29 @@ mod tests {
             rows,
             vec![(0, 1, 1), (1, 1, 2), (2, 1, 3), (3, 2, 1), (4, 2, 2),]
         );
+    }
+
+    #[test]
+    fn sync_and_load_albums_populates_rows_and_thumbnails() {
+        let db_dir = TestDir::new("sync_load_db");
+        let cache_dir = TestDir::new("sync_load_cache");
+        let music_dir = TestDir::new("sync_load_music");
+
+        let album_dir = music_dir.path.join("Test Album");
+        copy_flac(&album_dir.join("01.flac"));
+        write_flac_tags(&album_dir.join("01.flac"), "Synced Album", 1, 1);
+
+        let rows = sync_and_load_albums(
+            &db_dir.path,
+            &cache_dir.path,
+            std::slice::from_ref(&music_dir.path),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Synced Album");
+        assert_eq!(rows[0].track_count, 1);
+        assert_eq!(rows[0].cover_key, None);
     }
 }
