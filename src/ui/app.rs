@@ -10,10 +10,11 @@ use egui::{CentralPanel, RichText, containers::panel::Panel};
 use crate::core::{PlayerCommand, PlayerHandle, PlayerSnapshot, Settings, ThemeSetting, TrackItem};
 use crate::library::art::generate_album_thumbnails;
 use crate::library::db::open_default_db;
-use crate::library::query::{AlbumOrder, AlbumRow, load_album_rows};
+use crate::library::query::{AlbumOrder, AlbumRow, load_album_rows, load_album_tracks};
 use crate::library::store::{ScanProgress, sync_library};
 use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
+use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
 use crate::ui::queue_table::show_queue_table;
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
@@ -36,6 +37,7 @@ pub struct StatisticalPlayerApp {
     player: PlayerHandle,
     snapshot: Arc<PlayerSnapshot>,
     control_bar: ControlBarState,
+    coverflow: CoverflowState,
     debug_overlay: DebugOverlayState,
     ui_tracks: Vec<TrackItem>,
     is_loading: bool,
@@ -72,6 +74,7 @@ impl StatisticalPlayerApp {
             player,
             snapshot,
             control_bar: ControlBarState::default(),
+            coverflow: CoverflowState::default(),
             debug_overlay: DebugOverlayState::default(),
             ui_tracks: Vec::new(),
             is_loading: false,
@@ -434,8 +437,21 @@ impl eframe::App for StatisticalPlayerApp {
             ui.add_space(4.0);
         });
 
-        // Central content area: virtualized queue table
+        // Central content area: flat coverflow + virtualized queue table
         CentralPanel::default().show(ui, |ui| {
+            if !self.albums.is_empty() {
+                if let Some(album_id) =
+                    show_coverflow(ui, &self.albums, &mut self.coverflow, tokens)
+                    && let Ok(conn) = open_default_db()
+                    && let Ok(tracks) = load_album_tracks(&conn, album_id)
+                    && !tracks.is_empty()
+                {
+                    let _ = self.player.send(PlayerCommand::ReplaceQueue(tracks));
+                    self.display_core_queue = true;
+                }
+                ui.add_space(8.0);
+            }
+
             let tracks_to_show = if self.display_core_queue {
                 &self.snapshot.queue
             } else {
@@ -443,13 +459,15 @@ impl eframe::App for StatisticalPlayerApp {
             };
 
             if tracks_to_show.is_empty() && !self.is_loading {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("Click \"Open folder\" to load a music folder.")
-                            .size(14.0)
-                            .color(tokens.secondary_text),
-                    );
-                });
+                if self.albums.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("click \"open folder\" or \"add folder\" to load music.")
+                                .size(14.0)
+                                .color(tokens.secondary_text),
+                        );
+                    });
+                }
                 return;
             }
 
