@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.1.0 (2026-12-17), early beta
+
+First playable beta. Tested on Windows and macOS; builds on Linux. Release exe is for Windows only.
+
+### Added
+- Audio engine: Symphonia decoding (FLAC, MP3, AAC in M4A, WAV, OGG Vorbis), full-precision f32 pipeline, resampling to the device rate, seeking, end-of-track drain, 10 ms fades on seek, pause and track change.
+- Dedicated audio thread and player core thread: queue, repeat (off, queue, track), next, previous, restart, stop, one-shot randomize, skip on broken files.
+- Folder loader: recursive, background tag reading, natural sort, progress while loading. Open folder button, drag and drop, last folder remembered.
+- UI: virtualized queue table, control bar (transport buttons, seek slider, volume and mute, format line), Phosphor icons, light and dark theme, F12 debug overlay.
+- Command line tools: `audit`, `scan`, `play`, `queue`.
+
+### Fixed
+- Stale audio from the previous track after skipping, once tracks had ended naturally.
+- Crackle on seeking and track changes.
+- Seek slider snapping back after a click, and playing the target twice.
+- Underrun counter counting idle time while paused or stopped.
+- UI repainting 20 times a second during playback (now about 4).
+
+### Known issues
+- No gapless playback and no library database yet.
+- Memory drifts up by a few MB per hour on very long runs (under investigation).
+- A sleeping hard disk can cause one audible stall at the first read.
+- Unsigned exe: Windows SmartScreen shows a warning.
+
 All notable changes to Statistical Player are documented here, organized by phase.
 
 ## [v0.0.0] - Phase 0: Foundation - 2026-10-23

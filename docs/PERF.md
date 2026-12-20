@@ -41,6 +41,23 @@ Start 21:31, stopped 22:21. M4A compilation folder loaded as the queue.
 
 Result: memory flat (+0.5 MB in 50 minutes). Underrun count of that run is **not valid** (see below). CPU was not recorded.
 
+## macOS soak test, 2026-12-14 (release build, window visible, screen on at zero brightness)
+Started 18:09, stopped 23:44 (5 h 35 min), M4A compilation queue, Repeat Queue.
+
+| Moment | Memory |
+| --- | --- |
+| Playlist opened | 122 MB |
+| Playback started | 127.3 MB |
+| After manual track changes | 126-128 MB (fluctuates) |
+| Test start 18:09 | 127.8 MB |
+| Checkpoint 21:43 | 134.5 MB |
+| Test end 23:44 | 149.5 MB |
+
+- **Underruns: 0** over 5 h 35 min.
+- Memory drifted up about 22 MB (about 1.9 MB/h for the first 3.5 h, about 7.4 MB/h for the last 2 h). Well under the 250 MB budget; not flat over long runs.
+- **Open:** per-load vs per-time growth. Test: fixtures folder, Repeat Track, 30-60 min; and `leaks <pid>` after a long run.
+- CPU: not recorded.
+
 ## Underrun counter
 - Old behaviour: counted every dry output frame while paused, stopped or loading. The soak showed 81,786,618, about 7 minutes of idle time at 192 kHz.
 - Fixed: one underrun per starvation episode, only while playing (armed after refill, disarmed on pause, stop, flush and load).
