@@ -7,8 +7,8 @@ use crate::library::query::AlbumRow;
 use crate::ui::theme::ThemeTokens;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke,
-    TextureHandle, TextureOptions, Vec2,
+    Align2, Color32, ColorImage, CornerRadius, Event, FontId, Key, MouseWheelUnit, Pos2, Rect,
+    Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use image::ImageReader;
 use std::collections::{HashMap, HashSet};
@@ -24,12 +24,32 @@ const SLEEVE_RADIUS: f32 = 8.0;
 const ANIM_DURATION: Duration = Duration::from_millis(250);
 const PREFETCH_MARGIN: isize = 6;
 const MAX_LRU_TEXTURES: usize = 96;
+const TRACKPAD_STEP_THRESHOLD: f32 = 40.0;
+
+/// Accumulates scroll deltas and emits at most one discrete step when
+/// `threshold` is reached, resetting the remainder.
+pub fn accumulate_scroll_step(accum: &mut f32, delta: f32, threshold: f32) -> isize {
+    if delta == 0.0 || threshold <= 0.0 {
+        return 0;
+    }
+    *accum += delta;
+    if *accum >= threshold {
+        *accum = 0.0;
+        1
+    } else if *accum <= -threshold {
+        *accum = 0.0;
+        -1
+    } else {
+        0
+    }
+}
 
 pub struct CoverflowState {
     target_index: usize,
     visual_pos: f32,
     anim_start_pos: f32,
     anim_start_time: Option<Instant>,
+    scroll_accum: f32,
     textures: HashMap<String, (u64, TextureHandle)>,
     lru_tick: u64,
     in_flight: HashSet<String>,
@@ -52,6 +72,7 @@ impl CoverflowState {
             visual_pos: 0.0,
             anim_start_pos: 0.0,
             anim_start_time: None,
+            scroll_accum: 0.0,
             textures: HashMap::new(),
             lru_tick: 0,
             in_flight: HashSet::new(),
@@ -243,21 +264,43 @@ pub fn show_coverflow(
 
     frame.show(ui, |ui| {
         let avail_w = ui.available_width();
-        let (strip_rect, strip_resp) =
+        let (strip_rect, _strip_resp) =
             ui.allocate_exact_size(Vec2::new(avail_w, COVERFLOW_HEIGHT - 20.0), Sense::click());
 
-        // Mouse wheel scrolling while hovering the coverflow strip
-        if strip_resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta);
-            let delta = if scroll.y.abs() >= scroll.x.abs() {
-                scroll.y
-            } else {
-                -scroll.x
-            };
-            if delta > 4.0 && state.target_index > 0 {
-                state.set_target(state.target_index - 1, max_idx);
-            } else if delta < -4.0 && state.target_index < max_idx {
-                state.set_target(state.target_index + 1, max_idx);
+        // Mouse wheel scrolling anywhere over the whole coverflow block
+        let pointer_in_block = ui.rect_contains_pointer(strip_rect);
+        if pointer_in_block {
+            let events = ui.input(|i| i.events.clone());
+            let mut wheel_steps: isize = 0;
+            for ev in events {
+                if let Event::MouseWheel { unit, delta, .. } = ev {
+                    let axis_delta = if delta.y.abs() >= delta.x.abs() {
+                        delta.y
+                    } else {
+                        -delta.x
+                    };
+                    if axis_delta == 0.0 {
+                        continue;
+                    }
+                    match unit {
+                        MouseWheelUnit::Line | MouseWheelUnit::Page => {
+                            state.scroll_accum = 0.0;
+                            wheel_steps += if axis_delta > 0.0 { -1 } else { 1 };
+                        }
+                        MouseWheelUnit::Point => {
+                            let step = accumulate_scroll_step(
+                                &mut state.scroll_accum,
+                                -axis_delta,
+                                TRACKPAD_STEP_THRESHOLD,
+                            );
+                            wheel_steps += step;
+                        }
+                    }
+                }
+            }
+            if wheel_steps != 0 {
+                let next = (state.target_index as isize + wheel_steps).clamp(0, max_idx as isize);
+                state.set_target(next as usize, max_idx);
             }
         }
 
@@ -374,4 +417,24 @@ pub fn show_coverflow(
     });
 
     activate_album_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_accumulator_emits_one_step_per_threshold_and_resets_remainder() {
+        let mut accum = 0.0;
+        assert_eq!(accumulate_scroll_step(&mut accum, 15.0, 40.0), 0);
+        assert_eq!(accumulate_scroll_step(&mut accum, 20.0, 40.0), 0);
+        // Reaches 55.0 >= 40.0 -> emits 1 and resets remainder to 0.0
+        assert_eq!(accumulate_scroll_step(&mut accum, 20.0, 40.0), 1);
+        assert_eq!(accum, 0.0);
+
+        // Next small delta does not carry over the old 15.0 remainder
+        assert_eq!(accumulate_scroll_step(&mut accum, 30.0, 40.0), 0);
+        assert_eq!(accumulate_scroll_step(&mut accum, -75.0, 40.0), -1);
+        assert_eq!(accum, 0.0);
+    }
 }
