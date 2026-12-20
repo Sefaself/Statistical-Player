@@ -4,6 +4,7 @@ pub mod album_rules;
 pub mod audit;
 pub mod db;
 pub mod loader;
+pub mod scanner;
 
 pub use audit::{AuditReport, FileAuditResult, FileAuditStatus, audit_single_file, run_audit};
 pub use loader::{LoaderEvent, load_folder, natural_cmp, sort_tracks};
