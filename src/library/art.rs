@@ -406,6 +406,37 @@ mod tests {
     }
 
     #[test]
+    fn embedded_cover_beats_folder_cover_jpg() {
+        let dir = TestDir::new("embedded_beats_jpg");
+        let album_dir = dir.path.join("album");
+        fs::create_dir_all(&album_dir).unwrap();
+
+        let folder_jpg = album_dir.join("cover.jpg");
+        ImageBuffer::from_fn(200, 200, |_, _| Rgb([0u8, 200, 0]))
+            .save(&folder_jpg)
+            .unwrap();
+
+        let embedded_png = dir.path.join("embedded.png");
+        write_png(&embedded_png, 320, 320, [200, 0, 0]);
+        let embedded_bytes = fs::read(&embedded_png).unwrap();
+
+        let flac_path = album_dir.join("01.flac");
+        fs::copy("tests/fixtures/flac_16bit.flac", &flac_path).unwrap();
+        let mut tagged = Probe::open(&flac_path).unwrap().read().unwrap();
+        if tagged.primary_tag().is_none() {
+            tagged.insert_tag(Tag::new(TagType::VorbisComments));
+        }
+        let pic = Picture::from_reader(&mut Cursor::new(&embedded_bytes)).unwrap();
+        tagged.primary_tag_mut().unwrap().push_picture(pic);
+        tagged
+            .save_to_path(&flac_path, WriteOptions::default())
+            .unwrap();
+
+        let source = choose_cover(&album_dir, Some(&flac_path), &[folder_jpg]);
+        assert_eq!(source, CoverSource::Embedded(embedded_bytes));
+    }
+
+    #[test]
     fn corrupt_and_oversized_images_return_none_without_error() {
         let dir = TestDir::new("corrupt_and_large");
         let cache_dir = dir.path.join("cache");
