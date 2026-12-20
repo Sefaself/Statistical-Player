@@ -50,6 +50,7 @@ pub struct CoverflowState {
     velocity: f32,
     last_anim_time: Option<Instant>,
     scroll_accum: f32,
+    last_click: Option<(i64, Pos2, Instant)>,
     textures: HashMap<String, (u64, TextureHandle)>,
     lru_tick: u64,
     in_flight: HashSet<String>,
@@ -73,6 +74,7 @@ impl CoverflowState {
             velocity: 0.0,
             last_anim_time: None,
             scroll_accum: 0.0,
+            last_click: None,
             textures: HashMap::new(),
             lru_tick: 0,
             in_flight: HashSet::new(),
@@ -356,68 +358,87 @@ pub fn show_coverflow(
             db.total_cmp(&da)
         });
 
-        let clip_rect = strip_rect.shrink2(Vec2::new(4.0, 0.0));
-        let clipped_painter = ui.painter().with_clip_rect(clip_rect);
+        let clip_rect = strip_rect;
         let mut clicked_side: Option<usize> = None;
 
-        for idx in draw_order {
-            let offset = idx as f32 - state.visual_pos;
-            let dist = offset.abs();
-            let size = if dist < 1.0 {
-                CENTER_SLEEVE_SIZE + (SIDE_SLEEVE_SIZE - CENTER_SLEEVE_SIZE) * dist
-            } else {
-                SIDE_SLEEVE_SIZE
-            };
-            let cx = center_x + offset * SLEEVE_STEP_X;
-            let rect = Rect::from_center_size(Pos2::new(cx, sleeve_center_y), Vec2::splat(size));
-            if !rect.intersects(clip_rect) {
-                continue;
-            }
-
-            let album = &albums[idx];
-            let interact_rect = rect.intersect(clip_rect);
-            let resp = ui.interact(
-                interact_rect,
-                ui.scope_id().with(("sleeve", idx)),
-                Sense::click(),
-            );
-            if resp.double_clicked() {
-                activate_album_id = Some(album.id);
-            } else if resp.clicked() && idx != state.target_index {
-                clicked_side = Some(idx);
-            }
-
-            if let Some(ref key) = album.cover_key
-                && let Some(ref tex) = state.request_texture(key, &ctx)
-            {
-                clipped_painter.rect_filled(
-                    rect,
-                    CornerRadius::same(SLEEVE_RADIUS as u8),
-                    tokens.raised,
-                );
-                clipped_painter.image(
-                    tex.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                draw_placeholder(&clipped_painter, rect, album);
-            }
-
-            let is_active = dist < 0.5;
-            let border = if is_active {
-                Stroke::new(2.0, tokens.accent)
-            } else {
-                Stroke::new(1.0, tokens.raised)
-            };
-            clipped_painter.rect_stroke(
-                rect.shrink(1.0),
-                CornerRadius::same(SLEEVE_RADIUS as u8),
-                border,
-                egui::StrokeKind::Inside,
-            );
+        // If the user double-clicked at nearly the same pointer position as click 1,
+        // activate the album from click 1 even if the spring already started sliding it.
+        if pointer_in_block
+            && ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            })
+            && let Some((clicked_id, clicked_pos, clicked_at)) = state.last_click
+            && clicked_at.elapsed() < std::time::Duration::from_millis(450)
+            && ui.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| p.distance(clicked_pos) <= 10.0)
+            })
+        {
+            activate_album_id = Some(clicked_id);
+            state.last_click = None;
         }
+
+        ui.scope_builder(egui::UiBuilder::new(), |ui| {
+            ui.set_clip_rect(clip_rect);
+            let clipped_painter = ui.painter().clone();
+
+            for idx in draw_order {
+                let offset = idx as f32 - state.visual_pos;
+                let dist = offset.abs();
+                let size = if dist < 1.0 {
+                    CENTER_SLEEVE_SIZE + (SIDE_SLEEVE_SIZE - CENTER_SLEEVE_SIZE) * dist
+                } else {
+                    SIDE_SLEEVE_SIZE
+                };
+                let cx = center_x + offset * SLEEVE_STEP_X;
+                let rect =
+                    Rect::from_center_size(Pos2::new(cx, sleeve_center_y), Vec2::splat(size));
+                if !rect.intersects(clip_rect) {
+                    continue;
+                }
+
+                let album = &albums[idx];
+                let interact_rect = rect.intersect(clip_rect);
+                let resp = ui.interact(
+                    interact_rect,
+                    ui.scope_id().with(("sleeve", idx)),
+                    Sense::click(),
+                );
+                if resp.clicked() && activate_album_id.is_none() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        state.last_click = Some((album.id, pos, Instant::now()));
+                    }
+                    if idx != state.target_index {
+                        clicked_side = Some(idx);
+                    }
+                }
+
+                if let Some(ref key) = album.cover_key
+                    && let Some(ref tex) = state.request_texture(key, &ctx)
+                {
+                    egui::Image::new(tex)
+                        .corner_radius(CornerRadius::same(SLEEVE_RADIUS as u8))
+                        .paint_at(ui, rect);
+                } else {
+                    draw_placeholder(&clipped_painter, rect, album);
+                }
+
+                let is_active = dist < 0.5;
+                let border = if is_active {
+                    Stroke::new(2.0, tokens.accent)
+                } else {
+                    Stroke::new(1.0, tokens.raised)
+                };
+                clipped_painter.rect_stroke(
+                    rect.shrink(1.0),
+                    CornerRadius::same(SLEEVE_RADIUS as u8),
+                    border,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        });
 
         if let Some(side_idx) = clicked_side {
             state.set_target(side_idx, max_idx);
@@ -427,7 +448,8 @@ pub fn show_coverflow(
         // Caption under the center sleeve (derived from visual_pos)
         let selected = &albums[active_idx];
         let title_y = sleeve_center_y + CENTER_SLEEVE_SIZE * 0.5 + 14.0;
-        clipped_painter.text(
+        let caption_painter = ui.painter_at(strip_rect);
+        caption_painter.text(
             Pos2::new(center_x, title_y),
             Align2::CENTER_TOP,
             &selected.title,
@@ -435,7 +457,7 @@ pub fn show_coverflow(
             tokens.primary_text,
         );
         if let Some(ref artist) = selected.artist {
-            clipped_painter.text(
+            caption_painter.text(
                 Pos2::new(center_x, title_y + 18.0),
                 Align2::CENTER_TOP,
                 artist,
