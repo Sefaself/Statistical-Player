@@ -381,7 +381,7 @@ pub fn show_coverflow(
                 ui.scope_id().with(("sleeve", idx)),
                 Sense::click(),
             );
-            if idx == state.target_index && resp.double_clicked() {
+            if resp.double_clicked() {
                 activate_album_id = Some(album.id);
             } else if resp.clicked() && idx != state.target_index {
                 clicked_side = Some(idx);
