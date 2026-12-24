@@ -110,6 +110,63 @@ pub fn format_track_line(track: &TrackItem) -> String {
     codec.to_string()
 }
 
+/// Minimum horizontal space before the VU meter hides on narrow windows.
+const VU_MIN_WIDTH: f32 = 110.0;
+/// Width reserved for the `fl` / `fr` labels.
+const VU_LABEL_WIDTH: f32 = 16.0;
+/// Height of each VU bar.
+const VU_BAR_HEIGHT: f32 = 9.0;
+/// Vertical gap between the `fl` and `fr` bars.
+const VU_ROW_GAP: f32 = 4.0;
+
+/// Draws the two VU bars (fl over fr) inside `area`, or nothing if too narrow.
+fn draw_vu_meter(
+    ui: &Ui,
+    area: Rect,
+    vu_l: &VuBallistics,
+    vu_r: &VuBallistics,
+    tokens: ThemeTokens,
+    rail_bg: Color32,
+) {
+    if area.width() < VU_MIN_WIDTH {
+        return;
+    }
+    let bar_left = area.left() + VU_LABEL_WIDTH;
+    let bar_width = area.right() - bar_left;
+    if bar_width <= 0.0 {
+        return;
+    }
+    let block_height = VU_BAR_HEIGHT * 2.0 + VU_ROW_GAP;
+    let top_start = area.center().y - block_height * 0.5;
+    let painter = ui.painter();
+
+    for (index, (label, vu)) in [("fl", vu_l), ("fr", vu_r)].into_iter().enumerate() {
+        let top = top_start + index as f32 * (VU_BAR_HEIGHT + VU_ROW_GAP);
+        painter.text(
+            pos2(area.left(), top + VU_BAR_HEIGHT * 0.5),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(10.0),
+            tokens.secondary_text,
+        );
+        let rail = Rect::from_min_size(pos2(bar_left, top), Vec2::new(bar_width, VU_BAR_HEIGHT));
+        painter.rect_filled(rail, CornerRadius::same(3), rail_bg);
+
+        let level = vu.level_fraction();
+        if level > 0.0 {
+            let fill = Rect::from_min_size(rail.min, Vec2::new(bar_width * level, VU_BAR_HEIGHT));
+            painter.rect_filled(fill, CornerRadius::same(3), tokens.accent);
+        }
+
+        let hold = vu.peak_hold_fraction();
+        if hold > 0.0 {
+            let tick_x = (bar_left + bar_width * hold).clamp(bar_left, bar_left + bar_width - 2.0);
+            let tick = Rect::from_min_size(pos2(tick_x, top), Vec2::new(2.0, VU_BAR_HEIGHT));
+            painter.rect_filled(tick, CornerRadius::same(1), tokens.primary_text);
+        }
+    }
+}
+
 /// Renders the bottom control bar:
 /// - Top row: fixed-width left now-playing cell (title, artist, format line),
 ///   horizontally centered transport buttons, fixed-width right volume + time cell.
@@ -167,9 +224,11 @@ pub fn show_control_bar(
         .1;
 
     let gap = 8.0_f32;
-    let center_w = 246.0_f32;
-    let right_w = 205.0_f32;
     let control_size = Vec2::new(35.0, 35.0);
+    let button_spacing = 6.0_f32;
+    // Seven buttons with six gaps; buttons stay centered in the window.
+    let center_w = 7.0 * control_size.x + 6.0 * button_spacing;
+    let right_w = 205.0_f32;
     let icon_size = 18.0_f32;
 
     let slider_rail_bg = if ui.visuals().dark_mode {
@@ -196,6 +255,15 @@ pub fn show_control_bar(
     let right_rect = Rect::from_min_max(
         pos2(right_left, avail_rect.top()),
         pos2(avail_rect.right(), avail_rect.bottom()),
+    );
+
+    // VU meter sits to the right of the transport buttons, shrinking with the
+    // gap and disappearing entirely when the window gets too narrow.
+    let vu_left = center_right + gap;
+    let vu_right = (right_left - gap).max(vu_left);
+    let vu_area = Rect::from_min_max(
+        pos2(vu_left, avail_rect.top()),
+        pos2(vu_right, avail_rect.bottom()),
     );
 
     // 1. Left cell: Title, Artist, Format line (truncated with ellipsis, no wrap)
@@ -256,7 +324,7 @@ pub fn show_control_bar(
                 .max_rect(center_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        center_ui.spacing_mut().item_spacing.x = 6.0;
+        center_ui.spacing_mut().item_spacing.x = button_spacing;
         center_ui.spacing_mut().button_padding = Vec2::ZERO;
 
         if icons::icon_button(
@@ -431,6 +499,15 @@ pub fn show_control_bar(
         }
     }
 
+    draw_vu_meter(
+        ui,
+        vu_area,
+        &state.vu_l,
+        &state.vu_r,
+        tokens,
+        slider_rail_bg,
+    );
+
     // Row 2: Full-width Seek slider under the buttons
     ui.add_space(2.0);
     let can_seek = total_dur_secs > 0.0 && snapshot.current_track().is_some();
@@ -490,48 +567,6 @@ pub fn show_control_bar(
             }
         }
     });
-
-    // Row 3: two horizontal VU bars (fl over fr), accent fill and peak tick.
-    ui.add_space(2.0);
-    let (_, vu_rect) = ui.allocate_space(Vec2::new(ui.available_width(), 14.0));
-    let painter = ui.painter();
-    let label_w = 16.0;
-    let bar_left = vu_rect.left() + label_w;
-    let bar_width = (vu_rect.right() - bar_left).max(0.0);
-    let bar_height = 5.0;
-    let row_gap = 4.0;
-    for (index, (label, vu)) in [("fl", &state.vu_l), ("fr", &state.vu_r)]
-        .into_iter()
-        .enumerate()
-    {
-        let top = vu_rect.top() + index as f32 * (bar_height + row_gap);
-        painter.text(
-            pos2(vu_rect.left(), top + bar_height * 0.5),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::monospace(9.0),
-            tokens.secondary_text,
-        );
-        if bar_width <= 0.0 {
-            continue;
-        }
-        let rail = Rect::from_min_size(pos2(bar_left, top), Vec2::new(bar_width, bar_height));
-        painter.rect_filled(rail, CornerRadius::same(2), slider_rail_bg);
-
-        let level = vu.level_fraction();
-        if level > 0.0 {
-            let fill_width = bar_width * level;
-            let fill = Rect::from_min_size(rail.min, Vec2::new(fill_width, bar_height));
-            painter.rect_filled(fill, CornerRadius::same(2), tokens.accent);
-        }
-
-        let hold = vu.peak_hold_fraction();
-        if hold > 0.0 {
-            let tick_x = (bar_left + bar_width * hold).clamp(bar_left, bar_left + bar_width - 2.0);
-            let tick = Rect::from_min_size(pos2(tick_x, top), Vec2::new(2.0, bar_height));
-            painter.rect_filled(tick, CornerRadius::same(1), tokens.primary_text);
-        }
-    }
 }
 
 #[cfg(test)]

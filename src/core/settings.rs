@@ -48,8 +48,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeSetting::System,
-            window_width: 1024.0,
-            window_height: 680.0,
+            window_width: 1280.0,
+            window_height: 720.0,
             keep_playing_in_background: true,
             visualizer_fps: 30,
             battery_saver: false,
@@ -158,8 +158,8 @@ mod tests {
         let decoded: Settings = toml::from_str(&toml_str).expect("deserialization failed");
 
         assert_eq!(decoded.theme, ThemeSetting::System);
-        assert_eq!(decoded.window_width, 1024.0);
-        assert_eq!(decoded.window_height, 680.0);
+        assert_eq!(decoded.window_width, 1280.0);
+        assert_eq!(decoded.window_height, 720.0);
         assert!(decoded.keep_playing_in_background);
         assert_eq!(decoded.visualizer_fps, 30);
         assert!(decoded.follow_playing_track);
