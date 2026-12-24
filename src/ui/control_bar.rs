@@ -11,6 +11,8 @@ use egui::{
 use crate::core::{
     PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, TrackItem,
 };
+use crate::library::db::default_db_path;
+use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
 use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::vu::VuBallistics;
@@ -23,7 +25,6 @@ const SEEK_SETTLE_TOLERANCE_SECS: f64 = 0.25;
 const SEEK_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// UI-local transient state for the control bar (seek drag preview & mute memory).
-#[derive(Debug, Clone)]
 pub struct ControlBarState {
     pub seek_dragging: bool,
     pub seek_preview_secs: f64,
@@ -34,6 +35,10 @@ pub struct ControlBarState {
     /// While pending, the slider keeps showing this target instead of snapping
     /// back to the old snapshot position. Holds (target, time sent).
     pub seek_pending: Option<(Duration, Instant)>,
+    pub waveform_worker: Option<WaveformWorker>,
+    pub waveform_track_id: Option<i64>,
+    pub waveform_peaks: Option<Vec<(i8, i8)>>,
+    pub waveform_generation: u64,
     pub muted: bool,
     pub pre_mute_volume: f32,
     pub vu_l: VuBallistics,
@@ -47,10 +52,95 @@ impl Default for ControlBarState {
             seek_preview_secs: 0.0,
             seek_anchor: None,
             seek_pending: None,
+            waveform_worker: None,
+            waveform_track_id: None,
+            waveform_peaks: None,
+            waveform_generation: 0,
             muted: false,
             pre_mute_volume: 1.0,
             vu_l: VuBallistics::default(),
             vu_r: VuBallistics::default(),
+        }
+    }
+}
+
+/// Finds the track queued after `current`, accounting for repeat-queue wrapping.
+fn next_queued_track<'a>(
+    snapshot: &'a PlayerSnapshot,
+    current: &TrackItem,
+) -> Option<&'a TrackItem> {
+    let position = snapshot.queue.iter().position(|t| t.id == current.id)?;
+    if let Some(next) = snapshot.queue.get(position + 1) {
+        return Some(next);
+    }
+    if snapshot.repeat_mode == RepeatMode::Queue {
+        return snapshot.queue.first().filter(|next| next.id != current.id);
+    }
+    None
+}
+
+/// Requests the current and next waveform on track changes and drains results.
+fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &egui::Context) {
+    let current = snapshot.current_track();
+    let current_id = current.and_then(|track| i64::try_from(track.id).ok());
+
+    if state.waveform_track_id != current_id {
+        state.waveform_track_id = current_id;
+        state.waveform_peaks = None;
+        if current_id.is_some() {
+            state.waveform_generation = state.waveform_generation.wrapping_add(1);
+            if state.waveform_worker.is_none() {
+                match default_db_path() {
+                    Ok(db_path) => {
+                        let repaint_ctx = ctx.clone();
+                        let wake_ui: Box<dyn Fn() + Send> =
+                            Box::new(move || repaint_ctx.request_repaint());
+                        match WaveformWorker::spawn(db_path, wake_ui) {
+                            Ok(worker) => state.waveform_worker = Some(worker),
+                            Err(error) => {
+                                tracing::warn!("Failed to start waveform worker: {error:#}");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Failed to find library database for waveform worker: {error:#}"
+                        );
+                    }
+                }
+            }
+            if let (Some(worker), Some(track), Some(track_id)) =
+                (state.waveform_worker.as_ref(), current, current_id)
+            {
+                let generation = state.waveform_generation;
+                worker.request_current(WaveformJob::new(track_id, track.path.clone(), generation));
+                if let Some(next) = next_queued_track(snapshot, track)
+                    && let Ok(next_id) = i64::try_from(next.id)
+                {
+                    worker.request_next(WaveformJob::new(next_id, next.path.clone(), generation));
+                }
+            }
+        }
+    }
+
+    if let Some(worker) = state.waveform_worker.as_ref() {
+        while let Ok(event) = worker.events().try_recv() {
+            match event {
+                WaveformEvent::Ready {
+                    track_id, peaks, ..
+                } => {
+                    if Some(track_id) == state.waveform_track_id {
+                        state.waveform_peaks = Some(peaks);
+                    }
+                }
+                WaveformEvent::Failed {
+                    track_id, error, ..
+                } => {
+                    if Some(track_id) == state.waveform_track_id {
+                        tracing::warn!(track_id, "Waveform failed: {error}");
+                    }
+                }
+            }
         }
     }
 }
@@ -252,6 +342,8 @@ pub fn show_control_bar(
     tokens: ThemeTokens,
 ) {
     let total_dur_secs = snapshot.duration.as_secs_f64();
+
+    sync_waveform(state, snapshot, ui.ctx());
 
     // VU meter: read callback peaks once per frame and advance ballistics.
     let is_playing = snapshot.state == PlaybackState::Playing;

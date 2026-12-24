@@ -439,6 +439,11 @@ fn process_job(
 ) -> WaveformEvent {
     match load_waveform(conn, job.track_id) {
         Ok(Some(peaks)) => {
+            tracing::info!(
+                track_id = job.track_id,
+                path = %job.path.display(),
+                "Waveform cache hit"
+            );
             return WaveformEvent::Ready {
                 track_id: job.track_id,
                 generation: job.generation,
