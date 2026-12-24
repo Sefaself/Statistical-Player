@@ -8,10 +8,12 @@
 use crate::audio::source::AudioSource;
 use crate::audio::waveform::{BUCKETS, WaveformBuilder};
 use anyhow::{Context, Result, anyhow, bail};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Snapshot of a track's file path, size and modification time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,12 +181,337 @@ fn metadata_mtime_ms(metadata: &fs::Metadata) -> Option<i64> {
         .map(|elapsed| elapsed.as_millis() as i64)
 }
 
+/// A request to compute (or load from cache) one track's waveform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveformJob {
+    pub track_id: i64,
+    pub path: PathBuf,
+    pub generation: u64,
+}
+
+impl WaveformJob {
+    pub fn new(track_id: i64, path: impl Into<PathBuf>, generation: u64) -> Self {
+        Self {
+            track_id,
+            path: path.into(),
+            generation,
+        }
+    }
+}
+
+/// Result sent back to the UI/core through the worker's event channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaveformEvent {
+    Ready {
+        track_id: i64,
+        generation: u64,
+        peaks: Vec<(i8, i8)>,
+        from_cache: bool,
+    },
+    Failed {
+        track_id: i64,
+        generation: u64,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum WaveformCommand {
+    RequestCurrent(WaveformJob),
+    RequestNext(WaveformJob),
+    SetGeneration(u64),
+    Shutdown,
+}
+
+/// Single background waveform worker.
+///
+/// The thread owns its own SQLite connection and decodes one file at a time
+/// (the library lives on a hard disk). It never touches the audio thread.
+pub struct WaveformWorker {
+    cmd_tx: Sender<WaveformCommand>,
+    event_rx: Receiver<WaveformEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+type ComputeFn = Box<dyn Fn(&Path) -> Result<Vec<(i8, i8)>> + Send + 'static>;
+type WaveformCompute<'a> = &'a dyn Fn(&Path) -> Result<Vec<(i8, i8)>>;
+
+impl WaveformWorker {
+    /// Spawns the single worker thread for the database at `db_path`.
+    pub fn spawn(db_path: impl Into<PathBuf>, wake_ui: Box<dyn Fn() + Send>) -> Result<Self> {
+        Self::spawn_with_compute(db_path.into(), wake_ui, Box::new(compute_waveform))
+    }
+
+    fn spawn_with_compute(
+        db_path: PathBuf,
+        wake_ui: Box<dyn Fn() + Send>,
+        compute: ComputeFn,
+    ) -> Result<Self> {
+        let conn = Connection::open(&db_path).with_context(|| {
+            format!(
+                "Failed to open waveform worker database {}",
+                db_path.display()
+            )
+        })?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .context("Failed to set waveform worker busy timeout")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .context("Failed to enable foreign keys in waveform worker")?;
+
+        let (cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let join = thread::Builder::new()
+            .name("waveform-worker".to_string())
+            .spawn(move || worker_loop(conn, cmd_rx, event_tx, wake_ui, compute))
+            .context("Failed to spawn waveform worker thread")?;
+
+        Ok(Self {
+            cmd_tx,
+            event_rx,
+            join: Some(join),
+        })
+    }
+
+    /// Receiver for completed or failed waveform jobs.
+    pub fn events(&self) -> &Receiver<WaveformEvent> {
+        &self.event_rx
+    }
+
+    /// Queues a high-priority job for the current track.
+    pub fn request_current(&self, job: WaveformJob) {
+        let _ = self.cmd_tx.send(WaveformCommand::RequestCurrent(job));
+    }
+
+    /// Queues a low-priority job for the next queued track.
+    pub fn request_next(&self, job: WaveformJob) {
+        let _ = self.cmd_tx.send(WaveformCommand::RequestNext(job));
+    }
+
+    /// Drops pending jobs from older track-change generations.
+    pub fn set_generation(&self, generation: u64) {
+        let _ = self.cmd_tx.send(WaveformCommand::SetGeneration(generation));
+    }
+
+    /// Stops the worker thread and waits for it to exit.
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = self.cmd_tx.send(WaveformCommand::Shutdown);
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for WaveformWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Default)]
+struct PendingJobs {
+    current: Option<WaveformJob>,
+    next: Option<WaveformJob>,
+    latest_generation: u64,
+}
+
+impl PendingJobs {
+    fn handle(&mut self, cmd: WaveformCommand) -> bool {
+        match cmd {
+            WaveformCommand::RequestCurrent(job) => {
+                if job.generation < self.latest_generation {
+                    return true;
+                }
+                self.latest_generation = job.generation;
+                self.drop_stale();
+                if self
+                    .next
+                    .as_ref()
+                    .is_some_and(|next| next.track_id == job.track_id)
+                {
+                    self.next = None;
+                }
+                self.current = Some(job);
+            }
+            WaveformCommand::RequestNext(job) => {
+                if job.generation < self.latest_generation {
+                    return true;
+                }
+                if job.generation > self.latest_generation {
+                    self.latest_generation = job.generation;
+                    self.drop_stale();
+                }
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.track_id == job.track_id)
+                {
+                    return true;
+                }
+                self.next = Some(job);
+            }
+            WaveformCommand::SetGeneration(generation) => {
+                if generation > self.latest_generation {
+                    self.latest_generation = generation;
+                    self.drop_stale();
+                }
+            }
+            WaveformCommand::Shutdown => return false,
+        }
+        true
+    }
+
+    fn drop_stale(&mut self) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|job| job.generation < self.latest_generation)
+        {
+            self.current = None;
+        }
+        if self
+            .next
+            .as_ref()
+            .is_some_and(|job| job.generation < self.latest_generation)
+        {
+            self.next = None;
+        }
+    }
+
+    fn take_next(&mut self) -> Option<WaveformJob> {
+        self.drop_stale();
+        self.current.take().or_else(|| self.next.take())
+    }
+}
+
+fn worker_loop(
+    conn: Connection,
+    cmd_rx: Receiver<WaveformCommand>,
+    event_tx: Sender<WaveformEvent>,
+    wake_ui: Box<dyn Fn() + Send>,
+    compute: ComputeFn,
+) {
+    let mut pending = PendingJobs::default();
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if !pending.handle(cmd) {
+                return;
+            }
+        }
+
+        let Some(job) = pending.take_next() else {
+            match cmd_rx.recv() {
+                Ok(cmd) => {
+                    if !pending.handle(cmd) {
+                        return;
+                    }
+                    continue;
+                }
+                Err(_) => return,
+            }
+        };
+
+        if job.generation < pending.latest_generation {
+            continue;
+        }
+
+        let event = process_job(&conn, &job, compute.as_ref());
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if !pending.handle(cmd) {
+                return;
+            }
+        }
+        if job.generation >= pending.latest_generation {
+            let _ = event_tx.send(event);
+            wake_ui();
+        }
+    }
+}
+
+fn process_job(
+    conn: &Connection,
+    job: &WaveformJob,
+    compute: WaveformCompute<'_>,
+) -> WaveformEvent {
+    match load_waveform(conn, job.track_id) {
+        Ok(Some(peaks)) => {
+            return WaveformEvent::Ready {
+                track_id: job.track_id,
+                generation: job.generation,
+                peaks,
+                from_cache: true,
+            };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return failed_event(job, format!("Failed to load waveform cache: {error:#}"));
+        }
+    }
+
+    let stamp = match track_file_stamp(conn, job.track_id) {
+        Ok(Some(stamp)) => stamp,
+        Ok(None) => {
+            return failed_event(job, format!("Track {} is not in the library", job.track_id));
+        }
+        Err(error) => {
+            return failed_event(job, format!("Failed to read track file stamp: {error:#}"));
+        }
+    };
+    if stamp.path != job.path {
+        return failed_event(
+            job,
+            format!("Track {} path does not match the library", job.track_id),
+        );
+    }
+
+    match compute(&job.path) {
+        Ok(peaks) => {
+            match save_waveform_if_unchanged(conn, job.track_id, &stamp, &peaks) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(
+                        track_id = job.track_id,
+                        "Waveform not cached because the track changed"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        track_id = job.track_id,
+                        error = %format!("{error:#}"),
+                        "Failed to cache waveform"
+                    );
+                }
+            }
+            WaveformEvent::Ready {
+                track_id: job.track_id,
+                generation: job.generation,
+                peaks,
+                from_cache: false,
+            }
+        }
+        Err(error) => failed_event(job, format!("{error:#}")),
+    }
+}
+
+fn failed_event(job: &WaveformJob, error: String) -> WaveformEvent {
+    WaveformEvent::Failed {
+        track_id: job.track_id,
+        generation: job.generation,
+        error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::db::open_db;
+    use crate::library::db::{db_path, open_db};
     use std::f32::consts::TAU;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     struct TestDir {
         path: PathBuf,
@@ -347,5 +674,132 @@ mod tests {
         fs::write(&wav_path, bytes).unwrap();
         assert!(!save_waveform_if_unchanged(&conn, track_id, &stamp, &peaks).unwrap());
         assert!(load_waveform(&conn, track_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_jobs_prioritize_current_and_drop_stale() {
+        let mut pending = PendingJobs::default();
+        pending.handle(WaveformCommand::RequestNext(WaveformJob::new(
+            2,
+            "next.flac",
+            1,
+        )));
+        pending.handle(WaveformCommand::RequestCurrent(WaveformJob::new(
+            1,
+            "current.flac",
+            1,
+        )));
+        assert_eq!(pending.take_next().unwrap().track_id, 1);
+        assert_eq!(pending.take_next().unwrap().track_id, 2);
+        assert!(pending.take_next().is_none());
+
+        pending.handle(WaveformCommand::RequestCurrent(WaveformJob::new(
+            3,
+            "old-current.flac",
+            1,
+        )));
+        pending.handle(WaveformCommand::RequestNext(WaveformJob::new(
+            4,
+            "old-next.flac",
+            1,
+        )));
+        pending.handle(WaveformCommand::SetGeneration(2));
+        assert!(pending.take_next().is_none());
+
+        pending.handle(WaveformCommand::RequestNext(WaveformJob::new(
+            5,
+            "stale-next.flac",
+            1,
+        )));
+        assert!(pending.take_next().is_none());
+
+        pending.handle(WaveformCommand::RequestCurrent(WaveformJob::new(
+            6,
+            "new-current.flac",
+            2,
+        )));
+        assert_eq!(pending.take_next().unwrap().track_id, 6);
+    }
+
+    #[test]
+    fn worker_request_receive_and_null_path_cache_hit() {
+        let dir = TestDir::new("worker");
+        let wav_path = dir.path.join("song.wav");
+        let sample_rate = 8000;
+        write_wav(
+            &wav_path,
+            sample_rate,
+            1,
+            &sine_samples(sample_rate, 8000, 220.0, 0.5),
+        );
+
+        let conn = open_db(&dir.path).expect("open db");
+        let track_id = insert_track(&conn, &wav_path);
+
+        let computes = Arc::new(AtomicUsize::new(0));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let computes_for_thread = Arc::clone(&computes);
+        let compute: ComputeFn = Box::new(move |path: &Path| {
+            computes_for_thread.fetch_add(1, Ordering::SeqCst);
+            if path.as_os_str().is_empty() {
+                bail!("null path must not be decoded");
+            }
+            compute_waveform(path)
+        });
+        let wakes_for_thread = Arc::clone(&wakes);
+        let wake_ui: Box<dyn Fn() + Send> = Box::new(move || {
+            wakes_for_thread.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let worker = WaveformWorker::spawn_with_compute(db_path(&dir.path), wake_ui, compute)
+            .expect("spawn worker");
+
+        worker.request_current(WaveformJob::new(track_id, wav_path.clone(), 1));
+        let first = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first event");
+        let first_peaks = match first {
+            WaveformEvent::Ready {
+                track_id: id,
+                generation,
+                peaks,
+                from_cache,
+            } => {
+                assert_eq!(id, track_id);
+                assert_eq!(generation, 1);
+                assert!(!from_cache);
+                assert_eq!(peaks.len(), BUCKETS);
+                assert!(peaks.iter().any(|&(lo, hi)| lo != 0 || hi != 0));
+                peaks
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+
+        // The empty ("null") path proves the second answer comes from cache.
+        worker.request_current(WaveformJob::new(track_id, PathBuf::new(), 2));
+        let second = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second event");
+        match second {
+            WaveformEvent::Ready {
+                track_id: id,
+                generation,
+                peaks,
+                from_cache,
+            } => {
+                assert_eq!(id, track_id);
+                assert_eq!(generation, 2);
+                assert_eq!(peaks, first_peaks);
+                assert!(from_cache);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        worker.shutdown();
     }
 }
