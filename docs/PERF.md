@@ -6,6 +6,14 @@ Measurements against the budgets in roadmap section 16. Newest findings first.
 - **Windows desktop (dev):** 28 threads, output device at 192 kHz, music library on a hard disk.
 - **MacBook Neo:** A18 Pro, 6 CPU cores, 5 GPU cores, macOS 27.3, SSD, release build.
 
+## Windows library and flat coverflow, 2026-12-24 (release build)
+- Rescan unchanged library: **under 0.5 s**.
+- Double-click to sound on the 2,670-track compilation: **instant**.
+- Idle: **0% CPU**.
+- Playing: **0.2% CPU / 0.2% GPU**.
+- Scrolling: **0.5% CPU / 3% GPU**.
+- Memory: **127 MB RAM**.
+
 ## Budget status (Phase 1)
 | Budget | Windows | macOS |
 | --- | --- | --- |

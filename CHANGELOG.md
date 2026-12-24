@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.0 (2026-12-24), early beta
+
+### Added
+- Library database with an incremental scanner for fast cold scans and unchanged rescans.
+- Cover discovery and thumbnail cache for library albums.
+- Flat coverflow with album thumbnails and double-click queue loading.
+
+### Fixed
+- Queue scroll reset and follow-playing-track behavior.
+
 ## v0.1.0 (2026-12-17), early beta
 
 First playable beta. Tested on Windows and macOS; builds on Linux. Release exe is for Windows only.
@@ -17,6 +27,7 @@ First playable beta. Tested on Windows and macOS; builds on Linux. Release exe i
 - Seek slider snapping back after a click, and playing the target twice.
 - Underrun counter counting idle time while paused or stopped.
 - UI repainting 20 times a second during playback (now about 4).
+- Excessive repeated log output in hot paths.
 
 ### Known issues
 - No gapless playback and no library database yet.
