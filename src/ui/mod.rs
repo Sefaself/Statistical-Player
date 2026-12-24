@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod icons;
 pub mod queue_table;
 pub mod theme;
+pub mod vu;
 
 pub use app::StatisticalPlayerApp;
 pub use theme::{ThemeTokens, apply_theme_preference, configure_theming};
