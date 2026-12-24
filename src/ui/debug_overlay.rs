@@ -67,9 +67,7 @@ impl DebugOverlayState {
             self.window_start = Instant::now();
         }
 
-        // Refresh ~2x/sec while visible
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
-
+        // Frame cadence is owned by the app-level repaint policy.
         let status = player.status();
         let underruns = status.underruns();
         let pos = status.position();

@@ -32,6 +32,9 @@ pub struct Settings {
     pub keep_playing_in_background: bool,
     /// Target frame rate for live visualizers (15, 30, or 60).
     pub visualizer_fps: u32,
+    /// Target frame rate for playback UI repaints (default 60).
+    #[serde(default = "default_target_fps")]
+    pub target_fps: u32,
     /// Battery saver mode for laptops (15 fps cap, paused spectrogram).
     pub battery_saver: bool,
     /// Whether the queue scrolls to follow the currently playing track.
@@ -52,6 +55,7 @@ impl Default for Settings {
             window_height: 720.0,
             keep_playing_in_background: true,
             visualizer_fps: 30,
+            target_fps: default_target_fps(),
             battery_saver: false,
             follow_playing_track: true,
             library_roots: Vec::new(),
@@ -62,6 +66,10 @@ impl Default for Settings {
 
 fn default_follow_playing_track() -> bool {
     true
+}
+
+fn default_target_fps() -> u32 {
+    60
 }
 
 impl Settings {
@@ -162,7 +170,22 @@ mod tests {
         assert_eq!(decoded.window_height, 720.0);
         assert!(decoded.keep_playing_in_background);
         assert_eq!(decoded.visualizer_fps, 30);
+        assert_eq!(decoded.target_fps, 60);
         assert!(decoded.follow_playing_track);
+    }
+
+    #[test]
+    fn old_settings_without_target_fps_deserialize_to_60() {
+        let old_toml = r#"
+theme = "dark"
+window_width = 1024.0
+window_height = 680.0
+keep_playing_in_background = true
+visualizer_fps = 30
+battery_saver = false
+"#;
+        let decoded: Settings = toml::from_str(old_toml).expect("deserialization failed");
+        assert_eq!(decoded.target_fps, 60);
     }
 
     #[test]

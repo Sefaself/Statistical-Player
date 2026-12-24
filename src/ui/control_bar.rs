@@ -298,22 +298,14 @@ pub fn show_control_bar(
     sync_waveform(state, snapshot, ui.ctx());
 
     // VU meter: read callback peaks once per frame and advance ballistics.
+    // Frame cadence is owned by the app-level repaint policy.
     let is_playing = snapshot.state == PlaybackState::Playing;
-    let window_visible = ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false));
     let dt = Duration::from_secs_f32(ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
     let status = player.status();
     let peak_l = status.peak_left();
     let peak_r = status.peak_right();
     state.vu_l.update(if is_playing { peak_l } else { 0.0 }, dt);
     state.vu_r.update(if is_playing { peak_r } else { 0.0 }, dt);
-    if window_visible {
-        if is_playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-        } else if !state.vu_l.is_at_floor() || !state.vu_r.is_at_floor() {
-            // Paused/stopped: keep repainting only while bars decay to zero.
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-        }
-    }
 
     // Drop the pending seek once the snapshot reflects it (or if it never arrives).
     state.waveform.tick_seek_pending(snapshot);

@@ -532,6 +532,16 @@ impl eframe::App for StatisticalPlayerApp {
         }
         self.debug_overlay
             .update_and_draw(ui, &self.player, &self.snapshot, tokens);
+
+        // Single playback frame cadence: drive playing UI and VU decay here.
+        let frame_interval =
+            std::time::Duration::from_secs_f64(1.0 / self.settings.target_fps.max(1) as f64);
+        let vu_active =
+            !self.control_bar.vu_l.is_at_floor() || !self.control_bar.vu_r.is_at_floor();
+        let is_playing = self.snapshot.state == crate::core::PlaybackState::Playing;
+        if is_visible && (is_playing || vu_active) {
+            ui.ctx().request_repaint_after(frame_interval);
+        }
     }
 
     fn on_exit(&mut self) {
