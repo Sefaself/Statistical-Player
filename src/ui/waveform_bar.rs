@@ -33,27 +33,43 @@ const SEEK_SETTLE_TOLERANCE_SECS: f64 = 0.25;
 /// Safety net: stop showing a pending seek target after this long.
 const SEEK_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Converts a logical point size to physical texture pixels.
+fn physical_pixels(logical: f32, pixels_per_point: f32) -> usize {
+    (logical * pixels_per_point).round().max(1.0) as usize
+}
+
 #[derive(Default)]
 struct RebucketCache {
-    key: Option<(PathBuf, usize)>,
+    /// Path, logical width, and `pixels_per_point` bits.
+    key: Option<(PathBuf, usize, u32)>,
     peaks: Vec<(i8, i8)>,
 }
 
 impl RebucketCache {
-    fn get_or_update(&mut self, path: &Path, source: &[(i8, i8)], width: usize) -> &[(i8, i8)] {
+    fn get_or_update(
+        &mut self,
+        path: &Path,
+        source: &[(i8, i8)],
+        width: usize,
+        pixels_per_point: f32,
+    ) -> &[(i8, i8)] {
+        let scale_bits = pixels_per_point.to_bits();
         let same = self
             .key
             .as_ref()
-            .is_some_and(|(key_path, key_width)| key_path == path && *key_width == width);
+            .is_some_and(|(key_path, key_width, key_scale)| {
+                key_path == path && *key_width == width && *key_scale == scale_bits
+            });
         if !same {
-            self.peaks = rebucket(source, width);
-            self.key = Some((path.to_path_buf(), width));
+            let physical_width = physical_pixels(width as f32, pixels_per_point);
+            self.peaks = rebucket(source, physical_width);
+            self.key = Some((path.to_path_buf(), width, scale_bits));
         }
         &self.peaks
     }
 
     #[cfg(test)]
-    fn key(&self) -> Option<(PathBuf, usize)> {
+    fn key(&self) -> Option<(PathBuf, usize, u32)> {
         self.key.clone()
     }
 }
@@ -133,7 +149,8 @@ pub struct WaveformBarState {
     pub track_path: Option<PathBuf>,
     pub peaks: Option<Vec<(i8, i8)>>,
     texture: Option<TextureHandle>,
-    texture_key: Option<(PathBuf, usize)>,
+    /// Path, logical width, and `pixels_per_point` bits.
+    texture_key: Option<(PathBuf, usize, u32)>,
     rebucket_cache: RebucketCache,
     pub seek_dragging: bool,
     pub seek_preview_secs: f64,
@@ -245,6 +262,10 @@ impl WaveformBarState {
         }
         let width = wave_rect.width().floor().max(1.0) as usize;
         let height = wave_rect.height().floor().max(1.0) as usize;
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let scale_bits = pixels_per_point.to_bits();
+        let physical_width = physical_pixels(width as f32, pixels_per_point);
+        let physical_height = physical_pixels(height as f32, pixels_per_point);
 
         let pointer_to_secs = |x: f32| -> f64 {
             let fraction = ((x - wave_rect.left()) / wave_rect.width()).clamp(0.0, 1.0);
@@ -309,20 +330,25 @@ impl WaveformBarState {
                 || !self
                     .texture_key
                     .as_ref()
-                    .is_some_and(|(key_path, key_width)| {
-                        key_path == track_path && *key_width == width
+                    .is_some_and(|(key_path, key_width, key_scale)| {
+                        key_path == track_path && *key_width == width && *key_scale == scale_bits
                     });
             if needs_texture {
                 let image = {
-                    let rebucketed = self.rebucket_cache.get_or_update(track_path, peaks, width);
-                    render_waveform_image(rebucketed, width, height)
+                    let rebucketed = self.rebucket_cache.get_or_update(
+                        track_path,
+                        peaks,
+                        width,
+                        pixels_per_point,
+                    );
+                    render_waveform_image(rebucketed, physical_width, physical_height)
                 };
                 self.texture = Some(ui.ctx().load_texture(
                     "statistical_player_waveform",
                     image,
-                    TextureOptions::LINEAR,
+                    TextureOptions::NEAREST,
                 ));
-                self.texture_key = Some((track_path.to_path_buf(), width));
+                self.texture_key = Some((track_path.to_path_buf(), width, scale_bits));
             }
 
             if let Some(texture) = self.texture.as_ref() {
@@ -419,30 +445,58 @@ mod tests {
     }
 
     #[test]
-    fn rebucket_cache_is_keyed_by_path_and_width() {
+    fn rebucket_cache_is_keyed_by_path_width_and_scale() {
         let mut cache = RebucketCache::default();
         let source = [(-10, 10), (0, 0)];
         let track_a = Path::new("a.flac");
         let track_b = Path::new("b.flac");
-        let first = cache.get_or_update(track_a, &source, 4).to_vec();
-        assert_eq!(cache.key(), Some((track_a.to_path_buf(), 4)));
+        let first = cache.get_or_update(track_a, &source, 4, 1.0).to_vec();
+        assert_eq!(
+            cache.key(),
+            Some((track_a.to_path_buf(), 4, 1.0_f32.to_bits()))
+        );
         assert_eq!(first, vec![(-10, 10), (-10, 10), (0, 0), (0, 0)]);
 
         // Same key reuses the cached peaks even if the source changes.
         let changed = [(5, 5), (5, 5)];
-        let same = cache.get_or_update(track_a, &changed, 4).to_vec();
+        let same = cache.get_or_update(track_a, &changed, 4, 1.0).to_vec();
         assert_eq!(same, first);
-        assert_eq!(cache.key(), Some((track_a.to_path_buf(), 4)));
+        assert_eq!(
+            cache.key(),
+            Some((track_a.to_path_buf(), 4, 1.0_f32.to_bits()))
+        );
 
         // A new width recomputes.
-        let stretched = cache.get_or_update(track_a, &changed, 3).to_vec();
+        let stretched = cache.get_or_update(track_a, &changed, 3, 1.0).to_vec();
         assert_eq!(stretched, vec![(5, 5), (5, 5), (5, 5)]);
-        assert_eq!(cache.key(), Some((track_a.to_path_buf(), 3)));
+        assert_eq!(
+            cache.key(),
+            Some((track_a.to_path_buf(), 3, 1.0_f32.to_bits()))
+        );
 
-        // A new path recomputes even with the same width.
-        let other = cache.get_or_update(track_b, &changed, 3).to_vec();
-        assert_eq!(other, vec![(5, 5), (5, 5), (5, 5)]);
-        assert_eq!(cache.key(), Some((track_b.to_path_buf(), 3)));
+        // A new scale recomputes at the same logical width.
+        let hidpi = cache.get_or_update(track_a, &changed, 3, 2.0).to_vec();
+        assert_eq!(hidpi.len(), 6);
+        assert_eq!(
+            cache.key(),
+            Some((track_a.to_path_buf(), 3, 2.0_f32.to_bits()))
+        );
+
+        // A new path recomputes even with the same width and scale.
+        let other = cache.get_or_update(track_b, &changed, 3, 2.0).to_vec();
+        assert_eq!(other, vec![(5, 5); 6]);
+        assert_eq!(
+            cache.key(),
+            Some((track_b.to_path_buf(), 3, 2.0_f32.to_bits()))
+        );
+    }
+
+    #[test]
+    fn physical_pixels_scales_and_clamps() {
+        assert_eq!(physical_pixels(100.0, 1.0), 100);
+        assert_eq!(physical_pixels(100.0, 1.5), 150);
+        assert_eq!(physical_pixels(101.0, 1.25), 126);
+        assert_eq!(physical_pixels(0.0, 2.0), 1);
     }
 
     #[test]
