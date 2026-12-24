@@ -129,23 +129,8 @@ fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-fn gradient_color_at(
-    x: f32,
-    bar_left: f32,
-    bar_width: f32,
-    start_color: Color32,
-    end_color: Color32,
-) -> Color32 {
-    let t = if bar_width > 0.0 {
-        ((x - bar_left) / bar_width).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    mix_color(start_color, end_color, t)
-}
-
-/// Fills `rail` with a rounded gradient fixed to the whole bar: white-blue on
-/// the far left and blue on the far right, regardless of the current level.
+/// Fills the played part of `rail` with a gradient fixed to the whole bar:
+/// white-blue at the far left and blue at the far right, regardless of level.
 fn draw_gradient_fill(painter: &Painter, rail: Rect, level: f32, end_color: Color32) {
     let start_color = Color32::WHITE.lerp_to_gamma(end_color, VU_GRADIENT_START_MIX);
     let fill_width = rail.width() * level;
@@ -153,54 +138,14 @@ fn draw_gradient_fill(painter: &Painter, rail: Rect, level: f32, end_color: Colo
         return;
     }
     let fill = Rect::from_min_size(rail.min, Vec2::new(fill_width, rail.height()));
-    let radius = 3.0_f32.min(fill.width() * 0.5).min(fill.height() * 0.5);
-    let color_at = |x: f32| gradient_color_at(x, rail.left(), rail.width(), start_color, end_color);
-
-    // Convex rounded-rectangle fan, with every vertex colored by its fixed x
-    // position in the full bar.
+    let right_color = mix_color(start_color, end_color, level);
     let mut mesh = Mesh::default();
-    let center = fill.center();
-    mesh.colored_vertex(center, color_at(center.x));
-    let steps = 4;
-    let pi = std::f32::consts::PI;
-    let corners = [
-        (
-            pos2(fill.left() + radius, fill.top() + radius),
-            pi,
-            1.5 * pi,
-        ),
-        (
-            pos2(fill.right() - radius, fill.top() + radius),
-            1.5 * pi,
-            2.0 * pi,
-        ),
-        (
-            pos2(fill.right() - radius, fill.bottom() - radius),
-            0.0,
-            0.5 * pi,
-        ),
-        (
-            pos2(fill.left() + radius, fill.bottom() - radius),
-            0.5 * pi,
-            pi,
-        ),
-    ];
-    for (corner_center, start_angle, end_angle) in corners {
-        for step in 0..=steps {
-            let t = step as f32 / steps as f32;
-            let angle = start_angle + (end_angle - start_angle) * t;
-            let p = pos2(
-                corner_center.x + radius * angle.cos(),
-                corner_center.y + radius * angle.sin(),
-            );
-            mesh.colored_vertex(p, color_at(p.x));
-        }
-    }
-    let perimeter = corners.len() * (steps + 1);
-    for i in 0..perimeter {
-        let next = (i + 1) % perimeter;
-        mesh.add_triangle(0, (1 + i) as u32, (1 + next) as u32);
-    }
+    mesh.colored_vertex(fill.left_top(), start_color);
+    mesh.colored_vertex(fill.left_bottom(), start_color);
+    mesh.colored_vertex(fill.right_bottom(), right_color);
+    mesh.colored_vertex(fill.right_top(), right_color);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
     painter.add(mesh);
 }
 
