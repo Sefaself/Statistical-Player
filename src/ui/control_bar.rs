@@ -259,13 +259,17 @@ pub fn show_control_bar(
         pos2(avail_rect.right(), avail_rect.bottom()),
     );
 
-    // VU meter sits to the right of the transport buttons, shrinking with the
-    // gap and disappearing entirely when the window gets too narrow.
-    let vu_left = center_right + gap;
-    let vu_right = (right_left - gap).min(vu_left + VU_MAX_WIDTH).max(vu_left);
+    // VU meter sits to the right of the transport buttons, centered in the gap
+    // before the mute/volume cell. It caps its width on wide windows and
+    // disappears entirely when the gap gets too narrow.
+    let gap_left = center_right + gap;
+    let gap_right = (right_left - gap).max(gap_left);
+    let available_width = gap_right - gap_left;
+    let vu_width = available_width.min(VU_MAX_WIDTH);
+    let vu_left = gap_left + (available_width - vu_width) * 0.5;
     let vu_area = Rect::from_min_max(
         pos2(vu_left, avail_rect.top()),
-        pos2(vu_right, avail_rect.bottom()),
+        pos2(vu_left + vu_width, avail_rect.bottom()),
     );
 
     // 1. Left cell: Title, Artist, Format line (truncated with ellipsis, no wrap)
