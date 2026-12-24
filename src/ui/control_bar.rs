@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, Mesh, Painter, Rect, RichText, Slider,
-    Ui, UiBuilder, Vec2, pos2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Painter, Rect, RichText,
+    Slider, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, epaint::RectShape, pos2,
 };
 
 use crate::core::{
@@ -122,6 +122,8 @@ const VU_BAR_HEIGHT: f32 = 9.0;
 const VU_ROW_GAP: f32 = 4.0;
 /// How much accent blue is mixed with white at the left end of the gradient.
 const VU_GRADIENT_START_MIX: f32 = 0.45;
+/// Number of color samples in the fixed VU gradient texture.
+const VU_GRADIENT_TEXELS: usize = 256;
 
 fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -129,24 +131,54 @@ fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// Fills the played part of `rail` with a gradient fixed to the whole bar:
-/// white-blue at the far left and blue at the far right, regardless of level.
-fn draw_gradient_fill(painter: &Painter, rail: Rect, level: f32, end_color: Color32) {
+fn vu_gradient_image(end_color: Color32) -> ColorImage {
     let start_color = Color32::WHITE.lerp_to_gamma(end_color, VU_GRADIENT_START_MIX);
+    let pixels = (0..VU_GRADIENT_TEXELS)
+        .map(|i| {
+            let t = i as f32 / (VU_GRADIENT_TEXELS - 1) as f32;
+            mix_color(start_color, end_color, t)
+        })
+        .collect();
+    ColorImage::new([VU_GRADIENT_TEXELS, 1], pixels)
+}
+
+/// UV range that reveals only the played fraction of the fixed gradient.
+fn gradient_uv(level: f32) -> Rect {
+    let level = level.clamp(0.0, 1.0);
+    let texels = VU_GRADIENT_TEXELS as f32;
+    let half_texel = 0.5 / texels;
+    let gradient_span = 1.0 - 1.0 / texels;
+    Rect::from_min_max(
+        pos2(half_texel, 0.0),
+        pos2(half_texel + level * gradient_span, 1.0),
+    )
+}
+
+/// Fills the played part of `rail` with a rounded piece of the gradient texture
+/// sampled at its fixed full-bar position (white-blue left, blue right).
+fn draw_gradient_fill(
+    painter: &Painter,
+    rail: Rect,
+    level: f32,
+    gradient: &TextureHandle,
+    end_color: Color32,
+) {
+    let level = level.clamp(0.0, 1.0);
     let fill_width = rail.width() * level;
     if fill_width <= 0.0 {
         return;
     }
     let fill = Rect::from_min_size(rail.min, Vec2::new(fill_width, rail.height()));
-    let right_color = mix_color(start_color, end_color, level);
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(fill.left_top(), start_color);
-    mesh.colored_vertex(fill.left_bottom(), start_color);
-    mesh.colored_vertex(fill.right_bottom(), right_color);
-    mesh.colored_vertex(fill.right_top(), right_color);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
+    if fill_width <= 2.0 {
+        // Epaint tessellates very thin textured rects as untextured lines.
+        let start_color = Color32::WHITE.lerp_to_gamma(end_color, VU_GRADIENT_START_MIX);
+        let color = mix_color(start_color, end_color, level * 0.5);
+        painter.rect_filled(fill, CornerRadius::same(3), color);
+        return;
+    }
+    let shape = RectShape::filled(fill, CornerRadius::same(3), Color32::WHITE)
+        .with_texture(gradient.id(), gradient_uv(level));
+    painter.add(shape);
 }
 
 /// Draws the two VU bars (fl over fr) inside `area`, or nothing if too narrow.
@@ -170,6 +202,12 @@ fn draw_vu_meter(
     let top_start = area.center().y - block_height * 0.5;
     let painter = ui.painter();
     let clipping = vu_l.is_clipping() || vu_r.is_clipping();
+    let gradient = ui.ctx().load_texture_cached(
+        "statistical_player_vu_gradient",
+        Id::unique("statistical_player_vu_gradient"),
+        vu_gradient_image(tokens.accent),
+        TextureOptions::LINEAR,
+    );
 
     for (index, (label, vu)) in [("fl", vu_l), ("fr", vu_r)].into_iter().enumerate() {
         let top = top_start + index as f32 * (VU_BAR_HEIGHT + VU_ROW_GAP);
@@ -185,7 +223,7 @@ fn draw_vu_meter(
 
         let level = vu.level_fraction();
         if level > 0.0 {
-            draw_gradient_fill(painter, rail, level, tokens.accent);
+            draw_gradient_fill(painter, rail, level, &gradient, tokens.accent);
         }
 
         let hold = vu.peak_hold_fraction();
@@ -610,7 +648,10 @@ pub fn show_control_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::{VU_GRADIENT_START_MIX, format_track_line, mix_color, seek_on_release};
+    use super::{
+        VU_GRADIENT_START_MIX, VU_GRADIENT_TEXELS, format_track_line, gradient_uv, mix_color,
+        seek_on_release,
+    };
     use crate::core::TrackItem;
     use egui::Color32;
     use std::path::PathBuf;
@@ -664,6 +705,16 @@ mod tests {
         assert!((filled_mid.r() as i16 - full_quarter.r() as i16).abs() <= 2);
         assert!((filled_mid.g() as i16 - full_quarter.g() as i16).abs() <= 2);
         assert!((filled_mid.b() as i16 - full_quarter.b() as i16).abs() <= 2);
+    }
+
+    #[test]
+    fn gradient_uv_reveals_fixed_texture_without_stretching() {
+        let half = gradient_uv(0.5);
+        assert!((half.max.x - 0.5).abs() < 1e-6);
+        let full = gradient_uv(1.0);
+        let half_texel = 0.5 / VU_GRADIENT_TEXELS as f32;
+        assert!((full.min.x - half_texel).abs() < 1e-6);
+        assert!((full.max.x - (1.0 - half_texel)).abs() < 1e-6);
     }
 
     #[test]
