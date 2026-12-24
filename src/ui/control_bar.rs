@@ -112,6 +112,8 @@ pub fn format_track_line(track: &TrackItem) -> String {
 
 /// Minimum horizontal space before the VU meter hides on narrow windows.
 const VU_MIN_WIDTH: f32 = 110.0;
+/// Maximum horizontal space the VU meter takes on wide/fullscreen windows.
+const VU_MAX_WIDTH: f32 = 280.0;
 /// Width reserved for the `fl` / `fr` labels.
 const VU_LABEL_WIDTH: f32 = 16.0;
 /// Height of each VU bar.
@@ -260,7 +262,7 @@ pub fn show_control_bar(
     // VU meter sits to the right of the transport buttons, shrinking with the
     // gap and disappearing entirely when the window gets too narrow.
     let vu_left = center_right + gap;
-    let vu_right = (right_left - gap).max(vu_left);
+    let vu_right = (right_left - gap).min(vu_left + VU_MAX_WIDTH).max(vu_left);
     let vu_area = Rect::from_min_max(
         pos2(vu_left, avail_rect.top()),
         pos2(vu_right, avail_rect.bottom()),
