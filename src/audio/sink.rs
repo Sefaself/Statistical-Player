@@ -37,9 +37,9 @@ pub struct CallbackShared {
     /// The audio thread sets this once audio has been refilled after the last
     /// flush/load/seek, and clears it on flush, pause and stop.
     pub underrun_armed: AtomicBool,
-    /// Peak amplitude of Left channel in current block (f32 bits).
+    /// Peak amplitude of Left channel in current block, before volume (f32 bits).
     pub peak_l_bits: AtomicU32,
-    /// Peak amplitude of Right channel in current block (f32 bits).
+    /// Peak amplitude of Right channel in current block, before volume (f32 bits).
     pub peak_r_bits: AtomicU32,
     /// Whether output is currently paused (fading to silence).
     pub paused: AtomicBool,
@@ -255,6 +255,11 @@ fn drain_to_target(
     }
 }
 
+/// Returns `(out_l, out_r, meter_l, meter_r)`.
+///
+/// `out_*` has the current gain applied (this is what reaches the device).
+/// `meter_*` is the sample before volume, or zero for silence/flush so the VU
+/// does not show discarded old audio.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn next_output_frame(
@@ -269,7 +274,7 @@ fn next_output_frame(
     end_of_audio: u64,
     initial_drain: u64,
     dry: &mut bool,
-) -> (f32, f32) {
+) -> (f32, f32, f32, f32) {
     // 1. If a flush is pending, fade out old audio before discarding the remainder
     if *current_consumed < discard_target {
         if *current_gain > 0.0 {
@@ -282,11 +287,11 @@ fn next_output_frame(
                 if *current_gain <= 0.0 {
                     drain_to_target(consumer, discard_target, current_consumed);
                 }
-                return (out_l, out_r);
+                return (out_l, out_r, 0.0, 0.0);
             } else {
                 *current_consumed = discard_target;
                 *current_gain = 0.0;
-                return (0.0, 0.0);
+                return (0.0, 0.0, 0.0, 0.0);
             }
         } else {
             drain_to_target(consumer, discard_target, current_consumed);
@@ -306,7 +311,7 @@ fn next_output_frame(
         } else if *current_gain > target_gain {
             *current_gain = (*current_gain - ramp_rate).max(target_gain);
         }
-        (l * *current_gain, r * *current_gain)
+        (l * *current_gain, r * *current_gain, l, r)
     } else {
         let current_frame = *current_consumed + initial_drain + *drain_frames_rendered;
         if current_frame < end_of_audio {
@@ -325,7 +330,7 @@ fn next_output_frame(
         } else {
             *drain_frames_rendered += 1;
         }
-        (0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0)
     }
 }
 
@@ -357,7 +362,7 @@ fn render_callback_impl<T, F>(
     let mut drain_frames_rendered = 0_u64;
 
     for i in 0..frames {
-        let (out_l, out_r) = next_output_frame(
+        let (out_l, out_r, meter_l, meter_r) = next_output_frame(
             consumer,
             shared,
             current_gain,
@@ -371,8 +376,8 @@ fn render_callback_impl<T, F>(
             dry,
         );
 
-        let abs_l = out_l.abs();
-        let abs_r = out_r.abs();
+        let abs_l = meter_l.abs();
+        let abs_r = meter_r.abs();
         if abs_l > block_peak_l {
             block_peak_l = abs_l;
         }
@@ -384,6 +389,8 @@ fn render_callback_impl<T, F>(
         data[i * 2 + 1] = convert(out_r);
     }
 
+    // Plain store of this block's peak: the UI reads the latest block once per
+    // frame, so there is no need to accumulate across blocks with fetch_max.
     shared
         .peak_l_bits
         .store(block_peak_l.to_bits(), Ordering::Relaxed);
@@ -570,5 +577,64 @@ impl AudioSink for NullSink {
     fn pause(&self) -> Result<()> {
         self.shared.paused.store(true, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(
+        samples: &[f32],
+        volume: f32,
+        ramp_rate: f32,
+        discard_frames: u64,
+        out: &mut [f32],
+    ) -> [f32; 2] {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(64);
+        for &sample in samples {
+            producer.push(sample).unwrap();
+        }
+        let shared = CallbackShared::default();
+        shared
+            .volume_target_bits
+            .store(volume.to_bits(), Ordering::Relaxed);
+        shared
+            .discard_target
+            .store(discard_frames, Ordering::Relaxed);
+        let mut gain = 1.0_f32;
+        let mut dry = false;
+        render_callback_f32(out, &mut consumer, &shared, &mut gain, &mut dry, ramp_rate);
+        [shared.peak_left(), shared.peak_right()]
+    }
+
+    #[test]
+    fn callback_peak_is_before_volume_and_handles_mono() {
+        let mut out = [0.0_f32; 4];
+        let peaks = render(&[0.8, -0.4, -0.2, 0.6], 0.25, 10.0, 0, &mut out);
+        assert!((peaks[0] - 0.8).abs() < 1e-6, "left peak {}", peaks[0]);
+        assert!((peaks[1] - 0.6).abs() < 1e-6, "right peak {}", peaks[1]);
+        assert!((out[0] - 0.2).abs() < 1e-6, "output should be attenuated");
+        assert!((out[1] + 0.1).abs() < 1e-6, "output should be attenuated");
+
+        // Mono content arrives as identical L/R samples; both peaks match.
+        let mut out = [0.0_f32; 4];
+        let peaks = render(&[0.5, 0.5, -0.25, -0.25], 1.0, 1.0, 0, &mut out);
+        assert!((peaks[0] - 0.5).abs() < 1e-6);
+        assert!((peaks[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn callback_peak_is_zero_on_silence_and_flush() {
+        let mut out = [0.0_f32; 4];
+        let peaks = render(&[], 1.0, 1.0, 0, &mut out);
+        assert_eq!(peaks, [0.0, 0.0]);
+        assert_eq!(out, [0.0; 4]);
+
+        // Flush fades the old block out but publishes zero meter peaks.
+        let mut out = [0.0_f32; 4];
+        let peaks = render(&[0.9, -0.9, 0.8, -0.8], 1.0, 0.1, 2, &mut out);
+        assert_eq!(peaks, [0.0, 0.0]);
+        assert!(out[0] > 0.0, "flush still fades old audio");
     }
 }

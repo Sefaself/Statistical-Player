@@ -36,8 +36,8 @@ fn test_audio_callback_zero_allocations() {
     let mut dry = false;
     let ramp_rate = 0.002_f32;
 
-    // Pre-fill ring buffer with 512 stereo samples
-    for i in 0..512 {
+    // Pre-fill ring buffer with 256 stereo samples
+    for i in 0..256 {
         let _ = producer.push((i as f32) * 0.001);
     }
 
@@ -77,6 +77,10 @@ fn test_audio_callback_zero_allocations() {
         f32_allocs, 0,
         "render_callback_f32 allocated on heap ({f32_allocs} allocations)"
     );
+    assert!(
+        shared.peak_left() > 0.0 && shared.peak_right() > 0.0,
+        "callback should publish per-block peaks"
+    );
 
     // 4. Test underrun path (when buffer is empty)
     render_callback_f32(
@@ -92,6 +96,8 @@ fn test_audio_callback_zero_allocations() {
         underrun_allocs, 0,
         "render_callback_f32 underrun path allocated on heap ({underrun_allocs} allocations)"
     );
+    assert_eq!(shared.peak_left(), 0.0, "silence should publish zero peak");
+    assert_eq!(shared.peak_right(), 0.0, "silence should publish zero peak");
 
     // 5. Test i16 callback
     for i in 0..256 {
@@ -173,6 +179,16 @@ fn test_audio_callback_zero_allocations() {
         drain_allocs, 0,
         "drain tail path allocated on heap ({drain_allocs} allocations)"
     );
+    assert_eq!(
+        shared.peak_left(),
+        0.0,
+        "drain tail should publish zero peak"
+    );
+    assert_eq!(
+        shared.peak_right(),
+        0.0,
+        "drain tail should publish zero peak"
+    );
 
     // 9. Test flush + fade-out + fade-in path
     shared.end_of_audio_frame.store(u64::MAX, Ordering::Relaxed);
@@ -205,5 +221,15 @@ fn test_audio_callback_zero_allocations() {
     assert_eq!(
         fade_allocs, 0,
         "flush fade-out/fade-in path allocated on heap ({fade_allocs} allocations)"
+    );
+    assert_eq!(
+        shared.peak_left(),
+        0.0,
+        "flush path should publish zero peak"
+    );
+    assert_eq!(
+        shared.peak_right(),
+        0.0,
+        "flush path should publish zero peak"
     );
 }
