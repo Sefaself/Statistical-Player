@@ -33,9 +33,6 @@ const SEEK_SETTLE_TOLERANCE_SECS: f64 = 0.25;
 /// Safety net: stop showing a pending seek target after this long.
 const SEEK_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Minimum spacing between drag-triggered Seek commands (~10 per second).
-const DRAG_SEEK_INTERVAL: Duration = Duration::from_millis(100);
-
 #[derive(Default)]
 struct RebucketCache {
     key: Option<(PathBuf, usize)>,
@@ -64,14 +61,6 @@ impl RebucketCache {
 /// X coordinate of the played/unplayed clip boundary inside `rect`.
 fn played_clip_x(rect: Rect, fraction: f32) -> f32 {
     rect.left() + rect.width() * fraction.clamp(0.0, 1.0)
-}
-
-/// True when a drag Seek may be sent now (first move or interval elapsed).
-fn drag_seek_due(elapsed_since_last: Option<Duration>) -> bool {
-    match elapsed_since_last {
-        None => true,
-        Some(elapsed) => elapsed >= DRAG_SEEK_INTERVAL,
-    }
 }
 
 fn format_mss(secs: f64) -> String {
@@ -149,7 +138,6 @@ pub struct WaveformBarState {
     pub seek_dragging: bool,
     pub seek_preview_secs: f64,
     pub seek_pending: Option<(Duration, Instant)>,
-    last_drag_seek_at: Option<Instant>,
 }
 
 impl Default for WaveformBarState {
@@ -163,7 +151,6 @@ impl Default for WaveformBarState {
             seek_dragging: false,
             seek_preview_secs: 0.0,
             seek_pending: None,
-            last_drag_seek_at: None,
         }
     }
 }
@@ -180,7 +167,6 @@ impl WaveformBarState {
             self.seek_dragging = false;
             self.seek_preview_secs = 0.0;
             self.seek_pending = None;
-            self.last_drag_seek_at = None;
         }
     }
 
@@ -267,30 +253,18 @@ impl WaveformBarState {
 
         if can_seek {
             let current_secs = self.current_position_secs(snapshot).max(0.0);
-            let now = Instant::now();
             if response.drag_started() {
                 self.seek_dragging = true;
                 self.seek_pending = None;
-                self.last_drag_seek_at = None;
                 self.seek_preview_secs = response
                     .interact_pointer_pos()
                     .map_or(current_secs, |pos| pointer_to_secs(pos.x));
             }
 
             if response.dragged() {
-                if !self.seek_dragging {
-                    self.seek_dragging = true;
-                    self.last_drag_seek_at = None;
-                }
+                self.seek_dragging = true;
                 if let Some(pos) = response.interact_pointer_pos() {
                     self.seek_preview_secs = pointer_to_secs(pos.x);
-                }
-                let elapsed = self.last_drag_seek_at.map(|t| now.duration_since(t));
-                if drag_seek_due(elapsed) {
-                    let target =
-                        Duration::from_secs_f64(self.seek_preview_secs.clamp(0.0, duration_secs));
-                    let _ = player.send(PlayerCommand::Seek(target));
-                    self.last_drag_seek_at = Some(now);
                 }
             } else if response.drag_stopped() {
                 let was_dragging = self.seek_dragging;
@@ -300,7 +274,6 @@ impl WaveformBarState {
                 }
                 self.seek_preview_secs = self.seek_preview_secs.clamp(0.0, duration_secs);
                 let target = Duration::from_secs_f64(self.seek_preview_secs);
-                self.last_drag_seek_at = None;
                 if was_dragging {
                     let _ = player.send(PlayerCommand::Seek(target));
                     if snapshot.state != PlaybackState::Stopped {
@@ -470,15 +443,6 @@ mod tests {
         let other = cache.get_or_update(track_b, &changed, 3).to_vec();
         assert_eq!(other, vec![(5, 5), (5, 5), (5, 5)]);
         assert_eq!(cache.key(), Some((track_b.to_path_buf(), 3)));
-    }
-
-    #[test]
-    fn drag_seek_rate_limiter_allows_first_and_ten_per_second() {
-        assert!(drag_seek_due(None));
-        assert!(!drag_seek_due(Some(Duration::from_millis(0))));
-        assert!(!drag_seek_due(Some(Duration::from_millis(99))));
-        assert!(drag_seek_due(Some(Duration::from_millis(100))));
-        assert!(drag_seek_due(Some(Duration::from_millis(250))));
     }
 
     #[test]
