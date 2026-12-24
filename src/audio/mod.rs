@@ -5,6 +5,7 @@ pub mod resampler;
 pub mod sink;
 pub mod source;
 pub mod thread;
+pub mod waveform;
 
 pub use engine::AudioEngine;
 pub use resampler::AudioResampler;
