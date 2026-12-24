@@ -34,6 +34,9 @@ pub struct Settings {
     pub visualizer_fps: u32,
     /// Battery saver mode for laptops (15 fps cap, paused spectrogram).
     pub battery_saver: bool,
+    /// Whether the queue scrolls to follow the currently playing track.
+    #[serde(default = "default_follow_playing_track")]
+    pub follow_playing_track: bool,
     /// Configured library root paths.
     #[serde(default)]
     pub library_roots: Vec<PathBuf>,
@@ -50,10 +53,15 @@ impl Default for Settings {
             keep_playing_in_background: true,
             visualizer_fps: 30,
             battery_saver: false,
+            follow_playing_track: true,
             library_roots: Vec::new(),
             last_opened_folder: None,
         }
     }
+}
+
+fn default_follow_playing_track() -> bool {
+    true
 }
 
 impl Settings {
@@ -154,6 +162,7 @@ mod tests {
         assert_eq!(decoded.window_height, 680.0);
         assert!(decoded.keep_playing_in_background);
         assert_eq!(decoded.visualizer_fps, 30);
+        assert!(decoded.follow_playing_track);
     }
 
     #[test]
@@ -169,5 +178,19 @@ battery_saver = false
         let decoded: Settings = toml::from_str(old_toml).expect("deserialization failed");
         assert!(decoded.library_roots.is_empty());
         assert_eq!(decoded.theme, ThemeSetting::Dark);
+    }
+
+    #[test]
+    fn old_settings_without_follow_playing_track_deserialize_to_true() {
+        let old_toml = r#"
+theme = "dark"
+window_width = 1024.0
+window_height = 680.0
+keep_playing_in_background = true
+visualizer_fps = 30
+battery_saver = false
+"#;
+        let decoded: Settings = toml::from_str(old_toml).expect("deserialization failed");
+        assert!(decoded.follow_playing_track);
     }
 }

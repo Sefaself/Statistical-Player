@@ -488,6 +488,7 @@ impl eframe::App for StatisticalPlayerApp {
                 tracks_to_show,
                 playing_index,
                 self.queue_generation,
+                self.settings.follow_playing_track,
                 &mut self.queue_table,
                 tokens,
             ) {

@@ -1,6 +1,6 @@
 //! Virtualized queue table displaying loaded or queued tracks.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Layout, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -10,11 +10,16 @@ use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 
 const ROW_HEIGHT: f32 = 24.0;
+const MANUAL_SCROLL_GUARD: Duration = Duration::from_secs(5);
+const SCROLL_EPSILON: f32 = 0.5;
 
 /// Persistent scroll state for the queue table across frames.
 #[derive(Default)]
 pub struct QueueTableState {
     last_queue_generation: Option<u64>,
+    last_current_index: Option<usize>,
+    last_scroll_offset: Option<f32>,
+    last_manual_scroll: Option<Instant>,
 }
 
 impl QueueTableState {
@@ -23,6 +28,10 @@ impl QueueTableState {
         self.last_queue_generation = Some(queue_generation);
         replaced
     }
+}
+
+fn should_skip_follow(last_manual_scroll: Option<Instant>, now: Instant, guard: Duration) -> bool {
+    last_manual_scroll.is_some_and(|last| now.saturating_duration_since(last) < guard)
 }
 
 fn format_length(d: Duration) -> String {
@@ -40,16 +49,34 @@ pub fn show_queue_table(
     tracks: &[TrackItem],
     current_index: Option<usize>,
     queue_generation: u64,
+    follow_playing_track: bool,
     state: &mut QueueTableState,
     tokens: ThemeTokens,
 ) -> Option<usize> {
     let mut double_clicked_row = None;
+    let now = Instant::now();
     let reset_scroll = state.queue_was_replaced(queue_generation);
+    let mut scroll_to_playing = None;
+
+    if reset_scroll {
+        state.last_current_index = current_index;
+        state.last_manual_scroll = None;
+    } else if state.last_current_index != current_index {
+        if follow_playing_track
+            && let Some(index) = current_index
+            && index < tracks.len()
+            && !should_skip_follow(state.last_manual_scroll, now, MANUAL_SCROLL_GUARD)
+        {
+            scroll_to_playing = Some(index);
+        }
+        state.last_current_index = current_index;
+    }
 
     let mut builder = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
+        .animate_scrolling(false)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(28.0)) // Playing marker
         .column(Column::exact(44.0)) // Track #
@@ -60,9 +87,11 @@ pub fn show_queue_table(
 
     if reset_scroll {
         builder = builder.vertical_scroll_offset(0.0);
+    } else if let Some(index) = scroll_to_playing {
+        builder = builder.scroll_to_row(index, None);
     }
 
-    builder
+    let output = builder
         .header(24.0, |mut header| {
             header.col(|ui| {
                 ui.label(RichText::new("").strong().color(tokens.secondary_text));
@@ -147,6 +176,18 @@ pub fn show_queue_table(
             });
         });
 
+    let offset_y = output.state.clamped_offset().y;
+    if reset_scroll || scroll_to_playing.is_some() {
+        state.last_scroll_offset = Some(offset_y);
+    } else if let Some(previous_offset) = state.last_scroll_offset {
+        if (offset_y - previous_offset).abs() > SCROLL_EPSILON {
+            state.last_manual_scroll = Some(now);
+        }
+        state.last_scroll_offset = Some(offset_y);
+    } else {
+        state.last_scroll_offset = Some(offset_y);
+    }
+
     double_clicked_row
 }
 
@@ -162,5 +203,24 @@ mod tests {
         assert!(!state.queue_was_replaced(1));
         assert!(state.queue_was_replaced(2));
         assert!(!state.queue_was_replaced(2));
+    }
+
+    #[test]
+    fn manual_scroll_guard_blocks_follow_for_five_seconds() {
+        let start = Instant::now();
+        let guard = Duration::from_secs(5);
+
+        assert!(!should_skip_follow(None, start, guard));
+        assert!(should_skip_follow(Some(start), start, guard));
+        assert!(should_skip_follow(
+            Some(start),
+            start + Duration::from_millis(4999),
+            guard
+        ));
+        assert!(!should_skip_follow(
+            Some(start),
+            start + Duration::from_secs(5),
+            guard
+        ));
     }
 }
