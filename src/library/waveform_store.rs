@@ -73,6 +73,27 @@ pub fn track_file_stamp(conn: &Connection, track_id: i64) -> Result<Option<Track
     .context("Failed to read track file stamp")
 }
 
+/// Reads the track row (id and file stamp) for an exact file path.
+fn track_row_by_path(conn: &Connection, path: &Path) -> Result<Option<(i64, TrackFileStamp)>> {
+    let path_str = path.to_string_lossy();
+    conn.query_row(
+        "SELECT id, path, file_size, mtime_ms FROM tracks WHERE path = ?1",
+        [path_str.as_ref()],
+        |row| {
+            Ok((
+                row.get(0)?,
+                TrackFileStamp {
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    file_size: row.get(2)?,
+                    mtime_ms: row.get(3)?,
+                },
+            ))
+        },
+    )
+    .optional()
+    .context("Failed to read track row by path")
+}
+
 /// Saves all 4096 buckets in the `waveforms` table.
 pub fn save_waveform(conn: &Connection, track_id: i64, peaks: &[(i8, i8)]) -> Result<()> {
     if peaks.len() != BUCKETS {
@@ -181,7 +202,10 @@ fn metadata_mtime_ms(metadata: &fs::Metadata) -> Option<i64> {
         .map(|elapsed| elapsed.as_millis() as i64)
 }
 
-/// A request to compute (or load from cache) one track's waveform.
+/// A request to compute (or load from cache) one file's waveform.
+///
+/// `track_id` is only a caller label; the worker looks up the library row by
+/// `path`, because folder-flow queues may not carry database ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveformJob {
     pub track_id: i64,
@@ -204,12 +228,14 @@ impl WaveformJob {
 pub enum WaveformEvent {
     Ready {
         track_id: i64,
+        path: PathBuf,
         generation: u64,
         peaks: Vec<(i8, i8)>,
         from_cache: bool,
     },
     Failed {
         track_id: i64,
+        path: PathBuf,
         generation: u64,
         error: String,
     },
@@ -327,11 +353,7 @@ impl PendingJobs {
                 }
                 self.latest_generation = job.generation;
                 self.drop_stale();
-                if self
-                    .next
-                    .as_ref()
-                    .is_some_and(|next| next.track_id == job.track_id)
-                {
+                if self.next.as_ref().is_some_and(|next| next.path == job.path) {
                     self.next = None;
                 }
                 self.current = Some(job);
@@ -347,7 +369,7 @@ impl PendingJobs {
                 if self
                     .current
                     .as_ref()
-                    .is_some_and(|current| current.track_id == job.track_id)
+                    .is_some_and(|current| current.path == job.path)
                 {
                     return true;
                 }
@@ -437,62 +459,59 @@ fn process_job(
     job: &WaveformJob,
     compute: WaveformCompute<'_>,
 ) -> WaveformEvent {
-    match load_waveform(conn, job.track_id) {
-        Ok(Some(peaks)) => {
-            tracing::info!(
-                track_id = job.track_id,
-                path = %job.path.display(),
-                "Waveform cache hit"
-            );
-            return WaveformEvent::Ready {
-                track_id: job.track_id,
-                generation: job.generation,
-                peaks,
-                from_cache: true,
-            };
-        }
-        Ok(None) => {}
+    let row = match track_row_by_path(conn, &job.path) {
+        Ok(row) => row,
         Err(error) => {
-            return failed_event(job, format!("Failed to load waveform cache: {error:#}"));
-        }
-    }
-
-    let stamp = match track_file_stamp(conn, job.track_id) {
-        Ok(Some(stamp)) => stamp,
-        Ok(None) => {
-            return failed_event(job, format!("Track {} is not in the library", job.track_id));
-        }
-        Err(error) => {
-            return failed_event(job, format!("Failed to read track file stamp: {error:#}"));
+            return failed_event(job, format!("Failed to look up track by path: {error:#}"));
         }
     };
-    if stamp.path != job.path {
-        return failed_event(
-            job,
-            format!("Track {} path does not match the library", job.track_id),
-        );
+
+    if let Some((db_track_id, _)) = &row {
+        match load_waveform(conn, *db_track_id) {
+            Ok(Some(peaks)) => {
+                tracing::info!(
+                    track_id = *db_track_id,
+                    path = %job.path.display(),
+                    "Waveform cache hit"
+                );
+                return WaveformEvent::Ready {
+                    track_id: job.track_id,
+                    path: job.path.clone(),
+                    generation: job.generation,
+                    peaks,
+                    from_cache: true,
+                };
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return failed_event(job, format!("Failed to load waveform cache: {error:#}"));
+            }
+        }
     }
 
     match compute(&job.path) {
         Ok(peaks) => {
-            match save_waveform_if_unchanged(conn, job.track_id, &stamp, &peaks) {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::debug!(
-                        track_id = job.track_id,
-                        "Waveform not cached because the track changed"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        track_id = job.track_id,
-                        error = %format!("{error:#}"),
-                        "Failed to cache waveform"
-                    );
+            if let Some((db_track_id, stamp)) = &row {
+                match save_waveform_if_unchanged(conn, *db_track_id, stamp, &peaks) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(
+                            track_id = *db_track_id,
+                            "Waveform not cached because the track changed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            track_id = *db_track_id,
+                            error = %format!("{error:#}"),
+                            "Failed to cache waveform"
+                        );
+                    }
                 }
             }
             WaveformEvent::Ready {
                 track_id: job.track_id,
+                path: job.path.clone(),
                 generation: job.generation,
                 peaks,
                 from_cache: false,
@@ -505,6 +524,7 @@ fn process_job(
 fn failed_event(job: &WaveformJob, error: String) -> WaveformEvent {
     WaveformEvent::Failed {
         track_id: job.track_id,
+        path: job.path.clone(),
         generation: job.generation,
         error,
     }
@@ -727,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_request_receive_and_null_path_cache_hit() {
+    fn worker_request_receive_and_cache_hit() {
         let dir = TestDir::new("worker");
         let wav_path = dir.path.join("song.wav");
         let sample_rate = 8000;
@@ -746,9 +766,6 @@ mod tests {
         let computes_for_thread = Arc::clone(&computes);
         let compute: ComputeFn = Box::new(move |path: &Path| {
             computes_for_thread.fetch_add(1, Ordering::SeqCst);
-            if path.as_os_str().is_empty() {
-                bail!("null path must not be decoded");
-            }
             compute_waveform(path)
         });
         let wakes_for_thread = Arc::clone(&wakes);
@@ -767,11 +784,13 @@ mod tests {
         let first_peaks = match first {
             WaveformEvent::Ready {
                 track_id: id,
+                path,
                 generation,
                 peaks,
                 from_cache,
             } => {
                 assert_eq!(id, track_id);
+                assert_eq!(path, wav_path);
                 assert_eq!(generation, 1);
                 assert!(!from_cache);
                 assert_eq!(peaks.len(), BUCKETS);
@@ -782,8 +801,7 @@ mod tests {
         };
         assert_eq!(computes.load(Ordering::SeqCst), 1);
 
-        // The empty ("null") path proves the second answer comes from cache.
-        worker.request_current(WaveformJob::new(track_id, PathBuf::new(), 2));
+        worker.request_current(WaveformJob::new(track_id, wav_path.clone(), 2));
         let second = worker
             .events()
             .recv_timeout(Duration::from_secs(5))
@@ -791,11 +809,13 @@ mod tests {
         match second {
             WaveformEvent::Ready {
                 track_id: id,
+                path,
                 generation,
                 peaks,
                 from_cache,
             } => {
                 assert_eq!(id, track_id);
+                assert_eq!(path, wav_path);
                 assert_eq!(generation, 2);
                 assert_eq!(peaks, first_peaks);
                 assert!(from_cache);
@@ -805,6 +825,129 @@ mod tests {
         assert_eq!(computes.load(Ordering::SeqCst), 1);
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
+        worker.shutdown();
+    }
+
+    #[test]
+    fn worker_request_uses_path_when_track_id_is_wrong() {
+        let dir = TestDir::new("wrong_id");
+        let wav_path = dir.path.join("song.wav");
+        let sample_rate = 8000;
+        write_wav(
+            &wav_path,
+            sample_rate,
+            1,
+            &sine_samples(sample_rate, 8000, 220.0, 0.5),
+        );
+
+        let conn = open_db(&dir.path).expect("open db");
+        let db_track_id = insert_track(&conn, &wav_path);
+
+        let computes = Arc::new(AtomicUsize::new(0));
+        let computes_for_thread = Arc::clone(&computes);
+        let compute: ComputeFn = Box::new(move |path: &Path| {
+            computes_for_thread.fetch_add(1, Ordering::SeqCst);
+            compute_waveform(path)
+        });
+        let wake_ui: Box<dyn Fn() + Send> = Box::new(|| {});
+        let worker = WaveformWorker::spawn_with_compute(db_path(&dir.path), wake_ui, compute)
+            .expect("spawn worker");
+
+        let wrong_id = db_track_id + 1234;
+        worker.request_current(WaveformJob::new(wrong_id, wav_path.clone(), 1));
+        let first = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wrong-id request should succeed");
+        match first {
+            WaveformEvent::Ready {
+                track_id,
+                path,
+                generation,
+                peaks,
+                from_cache,
+            } => {
+                assert_eq!(track_id, wrong_id);
+                assert_eq!(path, wav_path);
+                assert_eq!(generation, 1);
+                assert!(!from_cache);
+                assert_eq!(peaks.len(), BUCKETS);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+        // Cached under the row found by path, never under the wrong supplied id.
+        assert!(load_waveform(&conn, db_track_id).unwrap().is_some());
+        assert!(load_waveform(&conn, wrong_id).unwrap().is_none());
+
+        worker.request_current(WaveformJob::new(wrong_id, wav_path, 2));
+        let second = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second event");
+        match second {
+            WaveformEvent::Ready {
+                generation,
+                from_cache,
+                ..
+            } => {
+                assert_eq!(generation, 2);
+                assert!(from_cache);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn worker_computes_without_caching_when_path_not_in_db() {
+        let dir = TestDir::new("not_in_db");
+        let wav_path = dir.path.join("song.wav");
+        let sample_rate = 8000;
+        write_wav(
+            &wav_path,
+            sample_rate,
+            1,
+            &sine_samples(sample_rate, 8000, 220.0, 0.5),
+        );
+
+        let conn = open_db(&dir.path).expect("open db");
+        let computes = Arc::new(AtomicUsize::new(0));
+        let computes_for_thread = Arc::clone(&computes);
+        let compute: ComputeFn = Box::new(move |path: &Path| {
+            computes_for_thread.fetch_add(1, Ordering::SeqCst);
+            compute_waveform(path)
+        });
+        let wake_ui: Box<dyn Fn() + Send> = Box::new(|| {});
+        let worker = WaveformWorker::spawn_with_compute(db_path(&dir.path), wake_ui, compute)
+            .expect("spawn worker");
+
+        worker.request_current(WaveformJob::new(42, wav_path.clone(), 1));
+        let event = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("event for uncached file");
+        match event {
+            WaveformEvent::Ready {
+                track_id,
+                path,
+                from_cache,
+                peaks,
+                ..
+            } => {
+                assert_eq!(track_id, 42);
+                assert_eq!(path, wav_path);
+                assert!(!from_cache);
+                assert_eq!(peaks.len(), BUCKETS);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+        let waveform_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM waveforms", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(waveform_count, 0);
         worker.shutdown();
     }
 }

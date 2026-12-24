@@ -5,6 +5,7 @@
 //! and played accent blue. While no waveform data is ready, a flat dim line is
 //! drawn instead.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -37,23 +38,26 @@ const DRAG_SEEK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct RebucketCache {
-    key: Option<(i64, usize)>,
+    key: Option<(PathBuf, usize)>,
     peaks: Vec<(i8, i8)>,
 }
 
 impl RebucketCache {
-    fn get_or_update(&mut self, track_id: i64, source: &[(i8, i8)], width: usize) -> &[(i8, i8)] {
-        let key = (track_id, width);
-        if self.key != Some(key) {
+    fn get_or_update(&mut self, path: &Path, source: &[(i8, i8)], width: usize) -> &[(i8, i8)] {
+        let same = self
+            .key
+            .as_ref()
+            .is_some_and(|(key_path, key_width)| key_path == path && *key_width == width);
+        if !same {
             self.peaks = rebucket(source, width);
-            self.key = Some(key);
+            self.key = Some((path.to_path_buf(), width));
         }
         &self.peaks
     }
 
     #[cfg(test)]
-    fn key(&self) -> Option<(i64, usize)> {
-        self.key
+    fn key(&self) -> Option<(PathBuf, usize)> {
+        self.key.clone()
     }
 }
 
@@ -137,10 +141,10 @@ fn render_waveform_image(peaks: &[(i8, i8)], width: usize, height: usize) -> Col
 
 /// Persistent UI state for the waveform seekbar.
 pub struct WaveformBarState {
-    pub track_id: Option<i64>,
+    pub track_path: Option<PathBuf>,
     pub peaks: Option<Vec<(i8, i8)>>,
     texture: Option<TextureHandle>,
-    texture_key: Option<(i64, usize)>,
+    texture_key: Option<(PathBuf, usize)>,
     rebucket_cache: RebucketCache,
     pub seek_dragging: bool,
     pub seek_preview_secs: f64,
@@ -151,7 +155,7 @@ pub struct WaveformBarState {
 impl Default for WaveformBarState {
     fn default() -> Self {
         Self {
-            track_id: None,
+            track_path: None,
             peaks: None,
             texture: None,
             texture_key: None,
@@ -165,10 +169,10 @@ impl Default for WaveformBarState {
 }
 
 impl WaveformBarState {
-    /// Clears waveform data when the current track changes.
-    pub fn begin_track(&mut self, track_id: Option<i64>) {
-        if self.track_id != track_id {
-            self.track_id = track_id;
+    /// Clears waveform data when the current track path changes.
+    pub fn begin_track(&mut self, track_path: Option<PathBuf>) {
+        if self.track_path != track_path {
+            self.track_path = track_path;
             self.peaks = None;
             self.texture = None;
             self.texture_key = None;
@@ -180,9 +184,9 @@ impl WaveformBarState {
         }
     }
 
-    /// Accepts waveform data for the current track.
-    pub fn set_peaks(&mut self, track_id: i64, peaks: Vec<(i8, i8)>) {
-        if self.track_id == Some(track_id) {
+    /// Accepts waveform data for the current track path.
+    pub fn set_peaks(&mut self, track_path: &Path, peaks: Vec<(i8, i8)>) {
+        if self.track_path.as_deref() == Some(track_path) {
             self.peaks = Some(peaks);
             self.texture = None;
             self.texture_key = None;
@@ -326,11 +330,18 @@ impl WaveformBarState {
         };
         let played_x = played_clip_x(wave_rect, played_fraction);
 
-        if let (Some(track_id), Some(peaks)) = (self.track_id, self.peaks.as_deref()) {
-            let key = (track_id, width);
-            if self.texture.is_none() || self.texture_key != Some(key) {
+        if let (Some(track_path), Some(peaks)) = (self.track_path.as_deref(), self.peaks.as_deref())
+        {
+            let needs_texture = self.texture.is_none()
+                || !self
+                    .texture_key
+                    .as_ref()
+                    .is_some_and(|(key_path, key_width)| {
+                        key_path == track_path && *key_width == width
+                    });
+            if needs_texture {
                 let image = {
-                    let rebucketed = self.rebucket_cache.get_or_update(track_id, peaks, width);
+                    let rebucketed = self.rebucket_cache.get_or_update(track_path, peaks, width);
                     render_waveform_image(rebucketed, width, height)
                 };
                 self.texture = Some(ui.ctx().load_texture(
@@ -338,7 +349,7 @@ impl WaveformBarState {
                     image,
                     TextureOptions::LINEAR,
                 ));
-                self.texture_key = Some(key);
+                self.texture_key = Some((track_path.to_path_buf(), width));
             }
 
             if let Some(texture) = self.texture.as_ref() {
@@ -435,28 +446,30 @@ mod tests {
     }
 
     #[test]
-    fn rebucket_cache_is_keyed_by_track_and_width() {
+    fn rebucket_cache_is_keyed_by_path_and_width() {
         let mut cache = RebucketCache::default();
         let source = [(-10, 10), (0, 0)];
-        let first = cache.get_or_update(1, &source, 4).to_vec();
-        assert_eq!(cache.key(), Some((1, 4)));
+        let track_a = Path::new("a.flac");
+        let track_b = Path::new("b.flac");
+        let first = cache.get_or_update(track_a, &source, 4).to_vec();
+        assert_eq!(cache.key(), Some((track_a.to_path_buf(), 4)));
         assert_eq!(first, vec![(-10, 10), (-10, 10), (0, 0), (0, 0)]);
 
         // Same key reuses the cached peaks even if the source changes.
         let changed = [(5, 5), (5, 5)];
-        let same = cache.get_or_update(1, &changed, 4).to_vec();
+        let same = cache.get_or_update(track_a, &changed, 4).to_vec();
         assert_eq!(same, first);
-        assert_eq!(cache.key(), Some((1, 4)));
+        assert_eq!(cache.key(), Some((track_a.to_path_buf(), 4)));
 
         // A new width recomputes.
-        let stretched = cache.get_or_update(1, &changed, 3).to_vec();
+        let stretched = cache.get_or_update(track_a, &changed, 3).to_vec();
         assert_eq!(stretched, vec![(5, 5), (5, 5), (5, 5)]);
-        assert_eq!(cache.key(), Some((1, 3)));
+        assert_eq!(cache.key(), Some((track_a.to_path_buf(), 3)));
 
-        // A new track recomputes even with the same width.
-        let other = cache.get_or_update(2, &changed, 3).to_vec();
+        // A new path recomputes even with the same width.
+        let other = cache.get_or_update(track_b, &changed, 3).to_vec();
         assert_eq!(other, vec![(5, 5), (5, 5), (5, 5)]);
-        assert_eq!(cache.key(), Some((2, 3)));
+        assert_eq!(cache.key(), Some((track_b.to_path_buf(), 3)));
     }
 
     #[test]

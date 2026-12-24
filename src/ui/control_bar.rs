@@ -62,11 +62,11 @@ fn next_queued_track<'a>(
 /// Requests the current and next waveform on track changes and drains results.
 fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &egui::Context) {
     let current = snapshot.current_track();
-    let current_id = current.and_then(|track| i64::try_from(track.id).ok());
+    let current_path = current.map(|track| track.path.clone());
 
-    if state.waveform.track_id != current_id {
-        state.waveform.begin_track(current_id);
-        if current_id.is_some() {
+    if state.waveform.track_path != current_path {
+        state.waveform.begin_track(current_path.clone());
+        if let (Some(track), Some(path)) = (current, current_path.as_ref()) {
             state.waveform_generation = state.waveform_generation.wrapping_add(1);
             if state.waveform_worker.is_none() {
                 match default_db_path() {
@@ -88,14 +88,12 @@ fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &e
                     }
                 }
             }
-            if let (Some(worker), Some(track), Some(track_id)) =
-                (state.waveform_worker.as_ref(), current, current_id)
-            {
+            if let Some(worker) = state.waveform_worker.as_ref() {
                 let generation = state.waveform_generation;
-                worker.request_current(WaveformJob::new(track_id, track.path.clone(), generation));
-                if let Some(next) = next_queued_track(snapshot, track)
-                    && let Ok(next_id) = i64::try_from(next.id)
-                {
+                let track_id = i64::try_from(track.id).unwrap_or_default();
+                worker.request_current(WaveformJob::new(track_id, path.clone(), generation));
+                if let Some(next) = next_queued_track(snapshot, track) {
+                    let next_id = i64::try_from(next.id).unwrap_or_default();
                     worker.request_next(WaveformJob::new(next_id, next.path.clone(), generation));
                 }
             }
@@ -105,18 +103,14 @@ fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &e
     if let Some(worker) = state.waveform_worker.as_ref() {
         while let Ok(event) = worker.events().try_recv() {
             match event {
-                WaveformEvent::Ready {
-                    track_id, peaks, ..
-                } => {
-                    if Some(track_id) == state.waveform.track_id {
-                        state.waveform.set_peaks(track_id, peaks);
+                WaveformEvent::Ready { path, peaks, .. } => {
+                    if state.waveform.track_path.as_deref() == Some(path.as_path()) {
+                        state.waveform.set_peaks(&path, peaks);
                     }
                 }
-                WaveformEvent::Failed {
-                    track_id, error, ..
-                } => {
-                    if Some(track_id) == state.waveform.track_id {
-                        tracing::warn!(track_id, "Waveform failed: {error}");
+                WaveformEvent::Failed { path, error, .. } => {
+                    if state.waveform.track_path.as_deref() == Some(path.as_path()) {
+                        tracing::warn!(path = %path.display(), "Waveform failed: {error}");
                     }
                 }
             }
