@@ -16,7 +16,7 @@ use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
-use crate::ui::queue_table::show_queue_table;
+use crate::ui::queue_table::{QueueTableState, show_queue_table};
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub struct StatisticalPlayerApp {
     ui_tracks: Vec<TrackItem>,
     is_loading: bool,
     display_core_queue: bool,
+    queue_generation: u64,
+    queue_table: QueueTableState,
     folder_pick_rx: Option<Receiver<Option<PathBuf>>>,
     folder_pick_mode: Option<FolderPickMode>,
     loader_rx: Option<Receiver<LoaderEvent>>,
@@ -79,6 +81,8 @@ impl StatisticalPlayerApp {
             ui_tracks: Vec::new(),
             is_loading: false,
             display_core_queue: false,
+            queue_generation: 0,
+            queue_table: QueueTableState::default(),
             folder_pick_rx: None,
             folder_pick_mode: None,
             loader_rx: None,
@@ -205,6 +209,7 @@ impl StatisticalPlayerApp {
         self.ui_tracks.clear();
         self.is_loading = true;
         self.display_core_queue = false;
+        self.queue_generation += 1;
 
         let (raw_tx, raw_rx) = unbounded::<LoaderEvent>();
         let (ui_tx, ui_rx) = unbounded::<LoaderEvent>();
@@ -448,6 +453,7 @@ impl eframe::App for StatisticalPlayerApp {
                 {
                     let _ = self.player.send(PlayerCommand::ReplaceQueue(tracks));
                     self.display_core_queue = true;
+                    self.queue_generation += 1;
                 }
                 ui.add_space(8.0);
             }
@@ -477,11 +483,19 @@ impl eframe::App for StatisticalPlayerApp {
                 None
             };
 
-            if let Some(clicked_row) = show_queue_table(ui, tracks_to_show, playing_index, tokens) {
+            if let Some(clicked_row) = show_queue_table(
+                ui,
+                tracks_to_show,
+                playing_index,
+                self.queue_generation,
+                &mut self.queue_table,
+                tokens,
+            ) {
                 if !self.display_core_queue {
                     let _ = self
                         .player
                         .send(PlayerCommand::ReplaceQueue(self.ui_tracks.clone()));
+                    self.queue_generation += 1;
                     if clicked_row != 0 {
                         let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
                     }

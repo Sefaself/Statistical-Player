@@ -11,6 +11,20 @@ use crate::ui::theme::ThemeTokens;
 
 const ROW_HEIGHT: f32 = 24.0;
 
+/// Persistent scroll state for the queue table across frames.
+#[derive(Default)]
+pub struct QueueTableState {
+    last_queue_generation: Option<u64>,
+}
+
+impl QueueTableState {
+    fn queue_was_replaced(&mut self, queue_generation: u64) -> bool {
+        let replaced = self.last_queue_generation != Some(queue_generation);
+        self.last_queue_generation = Some(queue_generation);
+        replaced
+    }
+}
+
 fn format_length(d: Duration) -> String {
     let total_secs = d.as_secs();
     let mins = total_secs / 60;
@@ -25,11 +39,14 @@ pub fn show_queue_table(
     ui: &mut Ui,
     tracks: &[TrackItem],
     current_index: Option<usize>,
+    queue_generation: u64,
+    state: &mut QueueTableState,
     tokens: ThemeTokens,
 ) -> Option<usize> {
     let mut double_clicked_row = None;
+    let reset_scroll = state.queue_was_replaced(queue_generation);
 
-    TableBuilder::new(ui)
+    let mut builder = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
@@ -39,7 +56,13 @@ pub fn show_queue_table(
         .column(Column::remainder().at_least(160.0).clip(true)) // Title
         .column(Column::initial(180.0).at_least(100.0).clip(true)) // Artist
         .column(Column::exact(52.0)) // Year
-        .column(Column::exact(60.0)) // Length
+        .column(Column::exact(60.0)); // Length
+
+    if reset_scroll {
+        builder = builder.vertical_scroll_offset(0.0);
+    }
+
+    builder
         .header(24.0, |mut header| {
             header.col(|ui| {
                 ui.label(RichText::new("").strong().color(tokens.secondary_text));
@@ -125,4 +148,19 @@ pub fn show_queue_table(
         });
 
     double_clicked_row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_generation_change_resets_scroll_once() {
+        let mut state = QueueTableState::default();
+
+        assert!(state.queue_was_replaced(1));
+        assert!(!state.queue_was_replaced(1));
+        assert!(state.queue_was_replaced(2));
+        assert!(!state.queue_was_replaced(2));
+    }
 }
