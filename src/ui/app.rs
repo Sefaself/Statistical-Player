@@ -496,7 +496,6 @@ impl eframe::App for StatisticalPlayerApp {
                     let _ = self
                         .player
                         .send(PlayerCommand::ReplaceQueue(self.ui_tracks.clone()));
-                    self.queue_generation += 1;
                     if clicked_row != 0 {
                         let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
                     }
