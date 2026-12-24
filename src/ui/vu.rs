@@ -33,6 +33,7 @@ pub struct VuBallistics {
     level_db: f32,
     peak_hold_db: f32,
     hold_remaining_secs: f32,
+    clip_remaining_secs: f32,
 }
 
 impl Default for VuBallistics {
@@ -41,6 +42,7 @@ impl Default for VuBallistics {
             level_db: MIN_DB,
             peak_hold_db: MIN_DB,
             hold_remaining_secs: 0.0,
+            clip_remaining_secs: 0.0,
         }
     }
 }
@@ -66,6 +68,11 @@ impl VuBallistics {
         db_to_fraction(self.peak_hold_db)
     }
 
+    /// True while a peak at or above full scale (distortion) is latched.
+    pub fn is_clipping(&self) -> bool {
+        self.clip_remaining_secs > 0.0
+    }
+
     /// True once both level and peak-hold tick have reached the silence floor.
     pub fn is_at_floor(&self) -> bool {
         self.level_db <= MIN_DB + 1e-4 && self.peak_hold_db <= MIN_DB + 1e-4
@@ -74,8 +81,15 @@ impl VuBallistics {
     /// Advances the ballistics by `dt` for a new linear input peak.
     pub fn update(&mut self, peak_linear: f32, dt: Duration) {
         let dt_secs = dt.as_secs_f32().max(0.0);
-        let target_db = amplitude_to_db(peak_linear);
+        let magnitude = peak_linear.abs();
+        let target_db = amplitude_to_db(magnitude);
         let release_step = RELEASE_DB_PER_SEC * dt_secs;
+
+        if magnitude.is_finite() && magnitude >= 1.0 {
+            self.clip_remaining_secs = PEAK_HOLD_SECS;
+        } else {
+            self.clip_remaining_secs = (self.clip_remaining_secs - dt_secs).max(0.0);
+        }
 
         // Instant attack, bounded release toward the current input.
         if target_db >= self.level_db {
@@ -151,6 +165,24 @@ mod tests {
         approx(vu.peak_hold_db(), -2.0);
         vu.update(0.5, Duration::from_millis(100));
         approx(vu.peak_hold_db(), -4.0);
+    }
+
+    #[test]
+    fn clipping_latches_for_hold_window() {
+        let mut vu = VuBallistics::default();
+        assert!(!vu.is_clipping());
+
+        vu.update(0.5, Duration::from_millis(16));
+        assert!(!vu.is_clipping());
+
+        vu.update(1.0, Duration::from_millis(16));
+        assert!(vu.is_clipping());
+
+        vu.update(0.5, Duration::from_millis(500));
+        assert!(vu.is_clipping());
+
+        vu.update(0.5, Duration::from_millis(600));
+        assert!(!vu.is_clipping());
     }
 
     #[test]

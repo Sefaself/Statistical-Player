@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Slider, Ui, UiBuilder,
-    Vec2, pos2,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Mesh, Painter, Rect, RichText, Slider,
+    Ui, UiBuilder, Vec2, pos2,
 };
 
 use crate::core::{
@@ -120,6 +120,34 @@ const VU_LABEL_WIDTH: f32 = 16.0;
 const VU_BAR_HEIGHT: f32 = 9.0;
 /// Vertical gap between the `fl` and `fr` bars.
 const VU_ROW_GAP: f32 = 4.0;
+/// How much accent blue is mixed with white at the left end of the gradient.
+const VU_GRADIENT_START_MIX: f32 = 0.45;
+
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Fills the played part of `rail` with a gradient fixed to the whole bar:
+/// white-blue at the far left and blue at the far right, regardless of level.
+fn draw_gradient_fill(painter: &Painter, rail: Rect, level: f32, end_color: Color32) {
+    let start_color = Color32::WHITE.lerp_to_gamma(end_color, VU_GRADIENT_START_MIX);
+    let fill_width = rail.width() * level;
+    if fill_width <= 0.0 {
+        return;
+    }
+    let fill = Rect::from_min_size(rail.min, Vec2::new(fill_width, rail.height()));
+    let right_color = mix_color(start_color, end_color, level);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(fill.left_top(), start_color);
+    mesh.colored_vertex(fill.left_bottom(), start_color);
+    mesh.colored_vertex(fill.right_bottom(), right_color);
+    mesh.colored_vertex(fill.right_top(), right_color);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+}
 
 /// Draws the two VU bars (fl over fr) inside `area`, or nothing if too narrow.
 fn draw_vu_meter(
@@ -141,6 +169,7 @@ fn draw_vu_meter(
     let block_height = VU_BAR_HEIGHT * 2.0 + VU_ROW_GAP;
     let top_start = area.center().y - block_height * 0.5;
     let painter = ui.painter();
+    let clipping = vu_l.is_clipping() || vu_r.is_clipping();
 
     for (index, (label, vu)) in [("fl", vu_l), ("fr", vu_r)].into_iter().enumerate() {
         let top = top_start + index as f32 * (VU_BAR_HEIGHT + VU_ROW_GAP);
@@ -156,15 +185,19 @@ fn draw_vu_meter(
 
         let level = vu.level_fraction();
         if level > 0.0 {
-            let fill = Rect::from_min_size(rail.min, Vec2::new(bar_width * level, VU_BAR_HEIGHT));
-            painter.rect_filled(fill, CornerRadius::same(3), tokens.accent);
+            draw_gradient_fill(painter, rail, level, tokens.accent);
         }
 
         let hold = vu.peak_hold_fraction();
         if hold > 0.0 {
             let tick_x = (bar_left + bar_width * hold).clamp(bar_left, bar_left + bar_width - 2.0);
+            let tick_color = if clipping {
+                tokens.accent
+            } else {
+                tokens.primary_text
+            };
             let tick = Rect::from_min_size(pos2(tick_x, top), Vec2::new(2.0, VU_BAR_HEIGHT));
-            painter.rect_filled(tick, CornerRadius::same(1), tokens.primary_text);
+            painter.rect_filled(tick, CornerRadius::same(1), tick_color);
         }
     }
 }
@@ -577,8 +610,9 @@ pub fn show_control_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_track_line, seek_on_release};
+    use super::{VU_GRADIENT_START_MIX, format_track_line, mix_color, seek_on_release};
     use crate::core::TrackItem;
+    use egui::Color32;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -616,6 +650,20 @@ mod tests {
     #[test]
     fn release_without_drag_sends_nothing() {
         assert_eq!(seek_on_release(false, None, secs(20.0)), None);
+    }
+
+    #[test]
+    fn gradient_stays_fixed_to_full_bar_width() {
+        let end = Color32::from_rgb(0x4f, 0xa3, 0xff);
+        let start = Color32::WHITE.lerp_to_gamma(end, VU_GRADIENT_START_MIX);
+        let level = 0.5_f32;
+        let fill_end = mix_color(start, end, level);
+        // At half of a half-filled bar the color matches a quarter of the full gradient.
+        let filled_mid = mix_color(start, fill_end, 0.5);
+        let full_quarter = mix_color(start, end, 0.25);
+        assert!((filled_mid.r() as i16 - full_quarter.r() as i16).abs() <= 2);
+        assert!((filled_mid.g() as i16 - full_quarter.g() as i16).abs() <= 2);
+        assert!((filled_mid.b() as i16 - full_quarter.b() as i16).abs() <= 2);
     }
 
     #[test]
