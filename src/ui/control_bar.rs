@@ -1,7 +1,7 @@
 //! Bottom transport control bar with fixed-center transport buttons,
 //! truncated now-playing metadata, seek slider, volume/mute control, and time readout.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Painter, Rect, RichText,
@@ -16,29 +16,13 @@ use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker}
 use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::vu::VuBallistics;
+use crate::ui::waveform_bar::WaveformBarState;
 
-/// How close the player snapshot must be to a seek target before the slider
-/// switches from the pending target back to the snapshot position.
-const SEEK_SETTLE_TOLERANCE_SECS: f64 = 0.25;
-
-/// Safety net: stop showing a pending seek target after this long.
-const SEEK_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// UI-local transient state for the control bar (seek drag preview & mute memory).
+/// UI-local transient state for the control bar (waveform work, mute memory).
 pub struct ControlBarState {
-    pub seek_dragging: bool,
-    pub seek_preview_secs: f64,
-    /// Position playback was already at when the current slider gesture began.
-    /// Releasing at this position does not need a Seek, so it is not sent.
-    pub seek_anchor: Option<Duration>,
-    /// Seek target that was sent but not yet reflected in the player snapshot.
-    /// While pending, the slider keeps showing this target instead of snapping
-    /// back to the old snapshot position. Holds (target, time sent).
-    pub seek_pending: Option<(Duration, Instant)>,
     pub waveform_worker: Option<WaveformWorker>,
-    pub waveform_track_id: Option<i64>,
-    pub waveform_peaks: Option<Vec<(i8, i8)>>,
     pub waveform_generation: u64,
+    pub waveform: WaveformBarState,
     pub muted: bool,
     pub pre_mute_volume: f32,
     pub vu_l: VuBallistics,
@@ -48,14 +32,9 @@ pub struct ControlBarState {
 impl Default for ControlBarState {
     fn default() -> Self {
         Self {
-            seek_dragging: false,
-            seek_preview_secs: 0.0,
-            seek_anchor: None,
-            seek_pending: None,
             waveform_worker: None,
-            waveform_track_id: None,
-            waveform_peaks: None,
             waveform_generation: 0,
+            waveform: WaveformBarState::default(),
             muted: false,
             pre_mute_volume: 1.0,
             vu_l: VuBallistics::default(),
@@ -84,9 +63,8 @@ fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &e
     let current = snapshot.current_track();
     let current_id = current.and_then(|track| i64::try_from(track.id).ok());
 
-    if state.waveform_track_id != current_id {
-        state.waveform_track_id = current_id;
-        state.waveform_peaks = None;
+    if state.waveform.track_id != current_id {
+        state.waveform.begin_track(current_id);
         if current_id.is_some() {
             state.waveform_generation = state.waveform_generation.wrapping_add(1);
             if state.waveform_worker.is_none() {
@@ -129,14 +107,14 @@ fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &e
                 WaveformEvent::Ready {
                     track_id, peaks, ..
                 } => {
-                    if Some(track_id) == state.waveform_track_id {
-                        state.waveform_peaks = Some(peaks);
+                    if Some(track_id) == state.waveform.track_id {
+                        state.waveform.set_peaks(track_id, peaks);
                     }
                 }
                 WaveformEvent::Failed {
                     track_id, error, ..
                 } => {
-                    if Some(track_id) == state.waveform_track_id {
+                    if Some(track_id) == state.waveform.track_id {
                         tracing::warn!(track_id, "Waveform failed: {error}");
                     }
                 }
@@ -150,25 +128,6 @@ fn format_time(d: Duration) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins}:{secs:02}")
-}
-
-/// Decides whether ending a seek-slider gesture should send one `Seek`.
-///
-/// `dragging` is true when a press or drag just ended. egui's slider senses
-/// drags only, so even a plain click starts and ends a drag. `last_sent` is the
-/// position playback was already at when the gesture began; `released` is the
-/// slider position when the pointer went up. `None` means "send nothing", which
-/// covers clicks on the playhead and dragging away and back to the start.
-fn seek_on_release(
-    dragging: bool,
-    last_sent: Option<Duration>,
-    released: Duration,
-) -> Option<Duration> {
-    if !dragging || last_sent == Some(released) {
-        None
-    } else {
-        Some(released)
-    }
 }
 
 /// Formats the codec/bit-depth/bitrate line for a track.
@@ -333,7 +292,7 @@ fn draw_vu_meter(
 /// Renders the bottom control bar:
 /// - Top row: fixed-width left now-playing cell (title, artist, format line),
 ///   horizontally centered transport buttons, fixed-width right volume + time cell.
-/// - Bottom row: full-width seek slider.
+/// - Bottom row: full-width waveform seekbar block.
 pub fn show_control_bar(
     ui: &mut Ui,
     player: &PlayerHandle,
@@ -341,8 +300,6 @@ pub fn show_control_bar(
     state: &mut ControlBarState,
     tokens: ThemeTokens,
 ) {
-    let total_dur_secs = snapshot.duration.as_secs_f64();
-
     sync_waveform(state, snapshot, ui.ctx());
 
     // VU meter: read callback peaks once per frame and advance ballistics.
@@ -364,23 +321,8 @@ pub fn show_control_bar(
     }
 
     // Drop the pending seek once the snapshot reflects it (or if it never arrives).
-    if let Some((target, sent_at)) = state.seek_pending {
-        let arrived = (snapshot.position.as_secs_f64() - target.as_secs_f64()).abs()
-            <= SEEK_SETTLE_TOLERANCE_SECS;
-        if arrived || sent_at.elapsed() >= SEEK_PENDING_TIMEOUT {
-            state.seek_pending = None;
-        }
-    }
-
-    let current_pos_secs = if state.seek_dragging {
-        state.seek_preview_secs
-    } else if let Some((target, _)) = state.seek_pending {
-        // Keep showing the target: the snapshot still has the pre-seek position
-        // until the audio thread has processed the seek.
-        target.as_secs_f64()
-    } else {
-        snapshot.position.as_secs_f64()
-    };
+    state.waveform.tick_seek_pending(snapshot);
+    let current_pos_secs = state.waveform.current_position_secs(snapshot);
 
     // Row 1: 3-cell fixed layout (Left: Now playing, Center: Transport buttons, Right: Volume + Time)
     let row_height = 54.0_f32;
@@ -677,113 +619,19 @@ pub fn show_control_bar(
         slider_rail_bg,
     );
 
-    // Row 2: Full-width Seek slider under the buttons
+    // Row 2: Full-width waveform seekbar block under the buttons
     ui.add_space(2.0);
-    let can_seek = total_dur_secs > 0.0 && snapshot.current_track().is_some();
-    let max_secs = if can_seek { total_dur_secs } else { 1.0 };
-    let mut slider_val = if can_seek {
-        current_pos_secs.clamp(0.0, max_secs)
-    } else {
-        0.0
-    };
-
-    ui.add_enabled_ui(can_seek, |ui| {
-        ui.visuals_mut().widgets.inactive.bg_fill = slider_rail_bg;
-        ui.spacing_mut().slider_width = ui.available_width();
-        let seek_resp = ui.add(
-            Slider::new(&mut slider_val, 0.0..=max_secs)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-
-        if seek_resp.drag_started() {
-            state.seek_dragging = true;
-            state.seek_pending = None;
-            // Remember where playback already was before the gesture changed the slider.
-            state.seek_anchor = Some(Duration::from_secs_f64(
-                current_pos_secs.clamp(0.0, max_secs),
-            ));
-            state.seek_preview_secs = slider_val;
-        }
-
-        if seek_resp.dragged() {
-            // Preview only: playback keeps going from the old position until release.
-            state.seek_dragging = true;
-            state.seek_preview_secs = slider_val;
-        } else if seek_resp.drag_stopped() {
-            let was_dragging = state.seek_dragging;
-            state.seek_dragging = false;
-            state.seek_preview_secs = slider_val;
-
-            let released = Duration::from_secs_f64(slider_val);
-            let target = seek_on_release(was_dragging, state.seek_anchor.take(), released);
-            if let Some(target) = target {
-                let _ = player.send(PlayerCommand::Seek(target));
-                // Hold the slider on the target until the snapshot catches up,
-                // otherwise it briefly snaps back to the pre-seek position.
-                if snapshot.state != PlaybackState::Stopped {
-                    state.seek_pending = Some((target, Instant::now()));
-                }
-            } else {
-                state.seek_pending = None;
-            }
-        } else if seek_resp.changed() {
-            // Keyboard or accessibility adjustment: one seek per change.
-            let target = Duration::from_secs_f64(slider_val);
-            let _ = player.send(PlayerCommand::Seek(target));
-            if snapshot.state != PlaybackState::Stopped {
-                state.seek_pending = Some((target, Instant::now()));
-            }
-        }
-    });
+    state.waveform.show(ui, snapshot, tokens);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         VU_GRADIENT_START_MIX, VU_GRADIENT_TEXELS, format_track_line, gradient_uv, mix_color,
-        seek_on_release,
     };
     use crate::core::TrackItem;
     use egui::Color32;
     use std::path::PathBuf;
-    use std::time::Duration;
-
-    fn secs(s: f64) -> Duration {
-        Duration::from_secs_f64(s)
-    }
-
-    #[test]
-    fn click_sends_one_seek() {
-        // A plain click on the track is a drag that starts and ends on the same frame sequence.
-        assert_eq!(seek_on_release(true, None, secs(42.0)), Some(secs(42.0)));
-    }
-
-    #[test]
-    fn drag_then_release_sends_one_seek() {
-        // Gesture began while playback was at 10 s; released at 55 s.
-        assert_eq!(
-            seek_on_release(true, Some(secs(10.0)), secs(55.0)),
-            Some(secs(55.0))
-        );
-    }
-
-    #[test]
-    fn no_movement_sends_nothing() {
-        // Released exactly where playback already was (e.g. clicking the playhead).
-        assert_eq!(seek_on_release(true, Some(secs(30.0)), secs(30.0)), None);
-    }
-
-    #[test]
-    fn drag_back_to_start_position_sends_nothing() {
-        // Dragged away and back to the position the gesture started from.
-        assert_eq!(seek_on_release(true, Some(secs(10.0)), secs(10.0)), None);
-    }
-
-    #[test]
-    fn release_without_drag_sends_nothing() {
-        assert_eq!(seek_on_release(false, None, secs(20.0)), None);
-    }
 
     #[test]
     fn gradient_stays_fixed_to_full_bar_width() {

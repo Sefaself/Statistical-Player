@@ -430,7 +430,7 @@ impl eframe::App for StatisticalPlayerApp {
         });
 
         // Bottom control bar
-        Panel::bottom("bottom_bar").min_size(84.0).show(ui, |ui| {
+        Panel::bottom("bottom_bar").min_size(156.0).show(ui, |ui| {
             ui.add_space(4.0);
             show_control_bar(
                 ui,
