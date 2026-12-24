@@ -3,13 +3,17 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align, Color32, Layout, Rect, RichText, Slider, Ui, UiBuilder, Vec2, pos2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Slider, Ui, UiBuilder,
+    Vec2, pos2,
+};
 
 use crate::core::{
     PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, TrackItem,
 };
 use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
+use crate::ui::vu::VuBallistics;
 
 /// How close the player snapshot must be to a seek target before the slider
 /// switches from the pending target back to the snapshot position.
@@ -32,6 +36,8 @@ pub struct ControlBarState {
     pub seek_pending: Option<(Duration, Instant)>,
     pub muted: bool,
     pub pre_mute_volume: f32,
+    pub vu_l: VuBallistics,
+    pub vu_r: VuBallistics,
 }
 
 impl Default for ControlBarState {
@@ -43,6 +49,8 @@ impl Default for ControlBarState {
             seek_pending: None,
             muted: false,
             pre_mute_volume: 1.0,
+            vu_l: VuBallistics::default(),
+            vu_r: VuBallistics::default(),
         }
     }
 }
@@ -114,6 +122,24 @@ pub fn show_control_bar(
     tokens: ThemeTokens,
 ) {
     let total_dur_secs = snapshot.duration.as_secs_f64();
+
+    // VU meter: read callback peaks once per frame and advance ballistics.
+    let is_playing = snapshot.state == PlaybackState::Playing;
+    let window_visible = ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false));
+    let dt = Duration::from_secs_f32(ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
+    let status = player.status();
+    let peak_l = status.peak_left();
+    let peak_r = status.peak_right();
+    state.vu_l.update(if is_playing { peak_l } else { 0.0 }, dt);
+    state.vu_r.update(if is_playing { peak_r } else { 0.0 }, dt);
+    if window_visible {
+        if is_playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if !state.vu_l.is_at_floor() || !state.vu_r.is_at_floor() {
+            // Paused/stopped: keep repainting only while bars decay to zero.
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+    }
 
     // Drop the pending seek once the snapshot reflects it (or if it never arrives).
     if let Some((target, sent_at)) = state.seek_pending {
@@ -464,6 +490,48 @@ pub fn show_control_bar(
             }
         }
     });
+
+    // Row 3: two horizontal VU bars (fl over fr), accent fill and peak tick.
+    ui.add_space(2.0);
+    let (_, vu_rect) = ui.allocate_space(Vec2::new(ui.available_width(), 14.0));
+    let painter = ui.painter();
+    let label_w = 16.0;
+    let bar_left = vu_rect.left() + label_w;
+    let bar_width = (vu_rect.right() - bar_left).max(0.0);
+    let bar_height = 5.0;
+    let row_gap = 4.0;
+    for (index, (label, vu)) in [("fl", &state.vu_l), ("fr", &state.vu_r)]
+        .into_iter()
+        .enumerate()
+    {
+        let top = vu_rect.top() + index as f32 * (bar_height + row_gap);
+        painter.text(
+            pos2(vu_rect.left(), top + bar_height * 0.5),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(9.0),
+            tokens.secondary_text,
+        );
+        if bar_width <= 0.0 {
+            continue;
+        }
+        let rail = Rect::from_min_size(pos2(bar_left, top), Vec2::new(bar_width, bar_height));
+        painter.rect_filled(rail, CornerRadius::same(2), slider_rail_bg);
+
+        let level = vu.level_fraction();
+        if level > 0.0 {
+            let fill_width = bar_width * level;
+            let fill = Rect::from_min_size(rail.min, Vec2::new(fill_width, bar_height));
+            painter.rect_filled(fill, CornerRadius::same(2), tokens.accent);
+        }
+
+        let hold = vu.peak_hold_fraction();
+        if hold > 0.0 {
+            let tick_x = (bar_left + bar_width * hold).clamp(bar_left, bar_left + bar_width - 2.0);
+            let tick = Rect::from_min_size(pos2(tick_x, top), Vec2::new(2.0, bar_height));
+            painter.rect_filled(tick, CornerRadius::same(1), tokens.primary_text);
+        }
+    }
 }
 
 #[cfg(test)]
