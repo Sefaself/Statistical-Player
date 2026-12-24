@@ -8,12 +8,12 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Color32, ColorImage, CornerRadius, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
-    Vec2, pos2,
+    Color32, ColorImage, CornerRadius, FontId, Painter, Rect, Sense, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, Vec2, pos2,
 };
 
 use crate::audio::waveform::rebucket;
-use crate::core::PlayerSnapshot;
+use crate::core::{PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot};
 use crate::ui::theme::ThemeTokens;
 
 const BLOCK_HEIGHT: f32 = 84.0;
@@ -31,6 +31,9 @@ const SEEK_SETTLE_TOLERANCE_SECS: f64 = 0.25;
 
 /// Safety net: stop showing a pending seek target after this long.
 const SEEK_PENDING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Minimum spacing between drag-triggered Seek commands (~10 per second).
+const DRAG_SEEK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct RebucketCache {
@@ -57,6 +60,55 @@ impl RebucketCache {
 /// X coordinate of the played/unplayed clip boundary inside `rect`.
 fn played_clip_x(rect: Rect, fraction: f32) -> f32 {
     rect.left() + rect.width() * fraction.clamp(0.0, 1.0)
+}
+
+/// True when a drag Seek may be sent now (first move or interval elapsed).
+fn drag_seek_due(elapsed_since_last: Option<Duration>) -> bool {
+    match elapsed_since_last {
+        None => true,
+        Some(elapsed) => elapsed >= DRAG_SEEK_INTERVAL,
+    }
+}
+
+fn format_mss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn draw_time_tooltip(painter: &Painter, wave_rect: Rect, x: f32, secs: f64, tokens: ThemeTokens) {
+    let galley = painter.layout_no_wrap(
+        format_mss(secs),
+        FontId::monospace(11.0),
+        tokens.primary_text,
+    );
+    let text_size = galley.size();
+    let padding = Vec2::new(6.0, 3.0);
+    let half_width = text_size.x * 0.5 + padding.x;
+    let center_x = if wave_rect.width() >= half_width * 2.0 {
+        x.clamp(
+            wave_rect.left() + half_width,
+            wave_rect.right() - half_width,
+        )
+    } else {
+        wave_rect.center().x
+    };
+    let rect = Rect::from_center_size(
+        pos2(
+            center_x,
+            wave_rect.top() + text_size.y * 0.5 + padding.y + 2.0,
+        ),
+        text_size + padding * 2.0,
+    );
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgb(0x20, 0x20, 0x20),
+    );
+    painter.galley(
+        pos2(rect.left() + padding.x, rect.top() + padding.y),
+        galley,
+        tokens.primary_text,
+    );
 }
 
 /// Draws one column of the mirrored waveform from its min/max bucket.
@@ -92,8 +144,8 @@ pub struct WaveformBarState {
     rebucket_cache: RebucketCache,
     pub seek_dragging: bool,
     pub seek_preview_secs: f64,
-    pub seek_anchor: Option<Duration>,
     pub seek_pending: Option<(Duration, Instant)>,
+    last_drag_seek_at: Option<Instant>,
 }
 
 impl Default for WaveformBarState {
@@ -106,8 +158,8 @@ impl Default for WaveformBarState {
             rebucket_cache: RebucketCache::default(),
             seek_dragging: false,
             seek_preview_secs: 0.0,
-            seek_anchor: None,
             seek_pending: None,
+            last_drag_seek_at: None,
         }
     }
 }
@@ -123,8 +175,8 @@ impl WaveformBarState {
             self.rebucket_cache = RebucketCache::default();
             self.seek_dragging = false;
             self.seek_preview_secs = 0.0;
-            self.seek_anchor = None;
             self.seek_pending = None;
+            self.last_drag_seek_at = None;
         }
     }
 
@@ -161,8 +213,22 @@ impl WaveformBarState {
     }
 
     /// Draws the full-width waveform block. No animation is requested here.
-    pub fn show(&mut self, ui: &mut Ui, snapshot: &PlayerSnapshot, tokens: ThemeTokens) {
-        let (_, block_rect) = ui.allocate_space(Vec2::new(ui.available_width(), BLOCK_HEIGHT));
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        player: &PlayerHandle,
+        snapshot: &PlayerSnapshot,
+        tokens: ThemeTokens,
+    ) {
+        let duration_secs = snapshot.duration.as_secs_f64();
+        let can_seek = duration_secs > 0.0 && snapshot.current_track().is_some();
+        let sense = if can_seek {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let (block_rect, response) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), BLOCK_HEIGHT), sense);
         let painter = ui.painter();
         let block_bg = if ui.visuals().dark_mode {
             Color32::from_rgb(0x2a, 0x2a, 0x2a)
@@ -190,7 +256,68 @@ impl WaveformBarState {
         let width = wave_rect.width().floor().max(1.0) as usize;
         let height = wave_rect.height().floor().max(1.0) as usize;
 
-        let duration_secs = snapshot.duration.as_secs_f64();
+        let pointer_to_secs = |x: f32| -> f64 {
+            let fraction = ((x - wave_rect.left()) / wave_rect.width()).clamp(0.0, 1.0);
+            fraction as f64 * duration_secs
+        };
+
+        if can_seek {
+            let current_secs = self.current_position_secs(snapshot).max(0.0);
+            let now = Instant::now();
+            if response.drag_started() {
+                self.seek_dragging = true;
+                self.seek_pending = None;
+                self.last_drag_seek_at = None;
+                self.seek_preview_secs = response
+                    .interact_pointer_pos()
+                    .map_or(current_secs, |pos| pointer_to_secs(pos.x));
+            }
+
+            if response.dragged() {
+                if !self.seek_dragging {
+                    self.seek_dragging = true;
+                    self.last_drag_seek_at = None;
+                }
+                if let Some(pos) = response.interact_pointer_pos() {
+                    self.seek_preview_secs = pointer_to_secs(pos.x);
+                }
+                let elapsed = self.last_drag_seek_at.map(|t| now.duration_since(t));
+                if drag_seek_due(elapsed) {
+                    let target =
+                        Duration::from_secs_f64(self.seek_preview_secs.clamp(0.0, duration_secs));
+                    let _ = player.send(PlayerCommand::Seek(target));
+                    self.last_drag_seek_at = Some(now);
+                }
+            } else if response.drag_stopped() {
+                let was_dragging = self.seek_dragging;
+                self.seek_dragging = false;
+                if let Some(pos) = response.interact_pointer_pos() {
+                    self.seek_preview_secs = pointer_to_secs(pos.x);
+                }
+                self.seek_preview_secs = self.seek_preview_secs.clamp(0.0, duration_secs);
+                let target = Duration::from_secs_f64(self.seek_preview_secs);
+                self.last_drag_seek_at = None;
+                if was_dragging {
+                    let _ = player.send(PlayerCommand::Seek(target));
+                    if snapshot.state != PlaybackState::Stopped {
+                        self.seek_pending = Some((target, Instant::now()));
+                    }
+                }
+            } else if response.clicked()
+                && let Some(pos) = response
+                    .interact_pointer_pos()
+                    .or_else(|| response.hover_pos())
+            {
+                let target_secs = pointer_to_secs(pos.x).clamp(0.0, duration_secs);
+                let target = Duration::from_secs_f64(target_secs);
+                self.seek_preview_secs = target_secs;
+                let _ = player.send(PlayerCommand::Seek(target));
+                if snapshot.state != PlaybackState::Stopped {
+                    self.seek_pending = Some((target, Instant::now()));
+                }
+            }
+        }
+
         let position_secs = self.current_position_secs(snapshot);
         let played_fraction = if duration_secs > 0.0 {
             (position_secs / duration_secs).clamp(0.0, 1.0) as f32
@@ -246,7 +373,7 @@ impl WaveformBarState {
             );
         }
 
-        if duration_secs > 0.0 && snapshot.current_track().is_some() {
+        if !self.seek_dragging && duration_secs > 0.0 && snapshot.current_track().is_some() {
             painter.line_segment(
                 [
                     pos2(played_x, wave_rect.top()),
@@ -254,6 +381,37 @@ impl WaveformBarState {
                 ],
                 Stroke::new(1.5, tokens.primary_text),
             );
+        }
+
+        let hover_line = if can_seek && !self.seek_dragging {
+            response
+                .hover_pos()
+                .filter(|pos| block_rect.contains(*pos))
+                .map(|pos| {
+                    let x = pos.x.clamp(wave_rect.left(), wave_rect.right());
+                    (x, pointer_to_secs(x))
+                })
+        } else {
+            None
+        };
+        let preview_line = if self.seek_dragging && duration_secs > 0.0 {
+            let secs = self.seek_preview_secs.clamp(0.0, duration_secs);
+            Some((played_x, secs))
+        } else {
+            hover_line
+        };
+
+        if let Some((x, secs)) = preview_line {
+            let line_color = if self.seek_dragging {
+                Color32::WHITE
+            } else {
+                tokens.secondary_text
+            };
+            painter.line_segment(
+                [pos2(x, wave_rect.top()), pos2(x, wave_rect.bottom())],
+                Stroke::new(1.0, line_color),
+            );
+            draw_time_tooltip(painter, wave_rect, x, secs, tokens);
         }
     }
 }
@@ -299,5 +457,21 @@ mod tests {
         let other = cache.get_or_update(2, &changed, 3).to_vec();
         assert_eq!(other, vec![(5, 5), (5, 5), (5, 5)]);
         assert_eq!(cache.key(), Some((2, 3)));
+    }
+
+    #[test]
+    fn drag_seek_rate_limiter_allows_first_and_ten_per_second() {
+        assert!(drag_seek_due(None));
+        assert!(!drag_seek_due(Some(Duration::from_millis(0))));
+        assert!(!drag_seek_due(Some(Duration::from_millis(99))));
+        assert!(drag_seek_due(Some(Duration::from_millis(100))));
+        assert!(drag_seek_due(Some(Duration::from_millis(250))));
+    }
+
+    #[test]
+    fn time_formats_as_m_ss() {
+        assert_eq!(format_mss(0.0), "0:00");
+        assert_eq!(format_mss(65.9), "1:05");
+        assert_eq!(format_mss(600.0), "10:00");
     }
 }

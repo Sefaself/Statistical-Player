@@ -1,5 +1,6 @@
 //! Bottom transport control bar with fixed-center transport buttons,
-//! truncated now-playing metadata, seek slider, volume/mute control, and time readout.
+//! truncated now-playing metadata, waveform seekbar, volume/mute control,
+//! and time readout.
 
 use std::time::Duration;
 
@@ -621,7 +622,7 @@ pub fn show_control_bar(
 
     // Row 2: Full-width waveform seekbar block under the buttons
     ui.add_space(2.0);
-    state.waveform.show(ui, snapshot, tokens);
+    state.waveform.show(ui, player, snapshot, tokens);
 }
 
 #[cfg(test)]
