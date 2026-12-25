@@ -22,6 +22,7 @@ use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
+use crate::ui::frame_clock::FrameClock;
 use crate::ui::queue_table::{QueueTableState, show_queue_table};
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
 
@@ -50,6 +51,7 @@ pub struct StatisticalPlayerApp {
     control_bar: ControlBarState,
     coverflow: CoverflowState,
     debug_overlay: DebugOverlayState,
+    frame_clock: FrameClock,
     ui_tracks: Vec<TrackItem>,
     is_loading: bool,
     display_core_queue: bool,
@@ -72,7 +74,10 @@ pub struct StatisticalPlayerApp {
 }
 
 impl StatisticalPlayerApp {
-    pub fn new(cc: &eframe::CreationContext, settings: Settings, player: PlayerHandle) -> Self {
+    pub fn new(cc: &eframe::CreationContext, mut settings: Settings, player: PlayerHandle) -> Self {
+        // Normalize the configured frame-rate target once at startup.
+        settings.target_fps = target_fps_choice(settings.target_fps);
+
         // Register custom fonts
         crate::ui::fonts::configure_fonts(&cc.egui_ctx);
 
@@ -95,6 +100,7 @@ impl StatisticalPlayerApp {
             control_bar: ControlBarState::default(),
             coverflow: CoverflowState::default(),
             debug_overlay: DebugOverlayState::default(),
+            frame_clock: FrameClock::default(),
             ui_tracks: Vec::new(),
             is_loading: false,
             display_core_queue: false,
@@ -593,7 +599,10 @@ impl StatisticalPlayerApp {
 
 impl eframe::App for StatisticalPlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let frame_start = self.debug_overlay.visible.then(std::time::Instant::now);
+        let frame_started = Instant::now();
+        let frame = self
+            .frame_clock
+            .begin(frame_started, self.settings.target_fps);
         let is_visible = ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false));
         self.window_visible.store(is_visible, Ordering::Relaxed);
 
@@ -681,6 +690,7 @@ impl eframe::App for StatisticalPlayerApp {
                 &self.player,
                 &self.snapshot,
                 &mut self.control_bar,
+                frame,
                 tokens,
             ) {
                 self.settings_open = true;
@@ -778,22 +788,20 @@ impl eframe::App for StatisticalPlayerApp {
 
         self.show_settings_window(ui.ctx(), tokens);
 
-        if let Some(start) = frame_start {
-            self.debug_overlay.record_frame_time(start.elapsed());
-        }
+        self.debug_overlay
+            .record_frame_time(frame_started.elapsed());
         self.debug_overlay
             .update_and_draw(ui, &self.player, &self.snapshot, tokens);
         self.flush_settings_if_due(ui.ctx());
 
-        // Single playback frame cadence: drive playing UI and VU decay here.
-        let frame_interval =
-            std::time::Duration::from_secs_f64(1.0 / self.settings.target_fps.max(1) as f64);
+        // Single visualization cadence: playback animations (VU, seekbar and
+        // future visualizers) all run from this shared frame clock.
         let vu_active =
             !self.control_bar.vu_l.is_at_floor() || !self.control_bar.vu_r.is_at_floor();
         let is_playing = self.snapshot.state == crate::core::PlaybackState::Playing;
-        if is_visible && (is_playing || vu_active) {
-            ui.ctx().request_repaint_after(frame_interval);
-        }
+        let animations_active = is_visible && (is_playing || vu_active);
+        self.frame_clock
+            .schedule_next(ui.ctx(), frame_started, frame, animations_active);
     }
 
     fn on_exit(&mut self) {

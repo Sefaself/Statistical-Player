@@ -198,24 +198,27 @@ impl WaveformBarState {
     }
 
     /// Drops the pending seek once playback reflects it or the timeout expires.
-    pub fn tick_seek_pending(&mut self, snapshot: &PlayerSnapshot) {
+    /// Returns true when a pending seek was cleared this frame.
+    pub fn tick_seek_pending(&mut self, snapshot: &PlayerSnapshot) -> bool {
         if let Some((target, sent_at)) = self.seek_pending {
             let arrived = (snapshot.position.as_secs_f64() - target.as_secs_f64()).abs()
                 <= SEEK_SETTLE_TOLERANCE_SECS;
             if arrived || sent_at.elapsed() >= SEEK_PENDING_TIMEOUT {
                 self.seek_pending = None;
+                return true;
             }
         }
+        false
     }
 
     /// Position in source time shown by the waveform playhead and time readout.
-    pub fn current_position_secs(&self, snapshot: &PlayerSnapshot) -> f64 {
+    pub fn current_position_secs(&self, playback_position_secs: f64) -> f64 {
         if self.seek_dragging {
             self.seek_preview_secs
         } else if let Some((target, _)) = self.seek_pending {
             target.as_secs_f64()
         } else {
-            snapshot.position.as_secs_f64()
+            playback_position_secs
         }
     }
 
@@ -225,6 +228,7 @@ impl WaveformBarState {
         ui: &mut Ui,
         player: &PlayerHandle,
         snapshot: &PlayerSnapshot,
+        playback_position_secs: f64,
         tokens: ThemeTokens,
     ) {
         let duration_secs = snapshot.duration.as_secs_f64();
@@ -273,7 +277,7 @@ impl WaveformBarState {
         };
 
         if can_seek {
-            let current_secs = self.current_position_secs(snapshot).max(0.0);
+            let current_secs = self.current_position_secs(playback_position_secs).max(0.0);
             if response.drag_started() {
                 self.seek_dragging = true;
                 self.seek_pending = None;
@@ -316,7 +320,7 @@ impl WaveformBarState {
             }
         }
 
-        let position_secs = self.current_position_secs(snapshot);
+        let position_secs = self.current_position_secs(playback_position_secs);
         let played_fraction = if duration_secs > 0.0 {
             (position_secs / duration_secs).clamp(0.0, 1.0) as f32
         } else {
@@ -504,5 +508,28 @@ mod tests {
         assert_eq!(format_mss(0.0), "0:00");
         assert_eq!(format_mss(65.9), "1:05");
         assert_eq!(format_mss(600.0), "10:00");
+    }
+
+    #[test]
+    fn pending_seek_overrides_playback_until_snapshot_arrives() {
+        let snapshot = PlayerSnapshot {
+            state: PlaybackState::Playing,
+            position: Duration::from_secs(4),
+            duration: Duration::from_secs(10),
+            ..PlayerSnapshot::default()
+        };
+        let mut state = WaveformBarState::default();
+        assert_eq!(state.current_position_secs(4.5), 4.5);
+
+        state.seek_pending = Some((Duration::from_secs(7), Instant::now()));
+        assert_eq!(state.current_position_secs(4.5), 7.0);
+        assert!(!state.tick_seek_pending(&snapshot));
+
+        let arrived = PlayerSnapshot {
+            position: Duration::from_secs(7),
+            ..snapshot
+        };
+        assert!(state.tick_seek_pending(&arrived));
+        assert_eq!(state.current_position_secs(7.1), 7.1);
     }
 }

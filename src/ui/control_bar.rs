@@ -14,7 +14,9 @@ use crate::core::{
 };
 use crate::library::db::default_db_path;
 use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
+use crate::ui::frame_clock::FrameTime;
 use crate::ui::icons;
+use crate::ui::playback_clock::PlaybackClock;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::vu::VuBallistics;
 use crate::ui::waveform_bar::WaveformBarState;
@@ -24,6 +26,7 @@ pub struct ControlBarState {
     pub waveform_worker: Option<WaveformWorker>,
     pub waveform_generation: u64,
     pub waveform: WaveformBarState,
+    pub playback_clock: PlaybackClock,
     pub muted: bool,
     pub pre_mute_volume: f32,
     pub vu_l: VuBallistics,
@@ -36,6 +39,7 @@ impl Default for ControlBarState {
             waveform_worker: None,
             waveform_generation: 0,
             waveform: WaveformBarState::default(),
+            playback_clock: PlaybackClock::default(),
             muted: false,
             pre_mute_volume: 1.0,
             vu_l: VuBallistics::default(),
@@ -293,23 +297,29 @@ pub fn show_control_bar(
     player: &PlayerHandle,
     snapshot: &PlayerSnapshot,
     state: &mut ControlBarState,
+    frame: FrameTime,
     tokens: ThemeTokens,
 ) -> bool {
     sync_waveform(state, snapshot, ui.ctx());
 
-    // VU meter: read callback peaks once per frame and advance ballistics.
-    // Frame cadence is owned by the app-level repaint policy.
+    // All playback motion runs from the shared UI frame clock.
     let is_playing = snapshot.state == PlaybackState::Playing;
-    let dt = Duration::from_secs_f32(ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
+    let dt = frame.dt;
     let status = player.status();
     let peak_l = status.peak_left();
     let peak_r = status.peak_right();
     state.vu_l.update(if is_playing { peak_l } else { 0.0 }, dt);
     state.vu_r.update(if is_playing { peak_r } else { 0.0 }, dt);
 
+    // Extrapolate position on every frame; snapshots alone update too slowly
+    // for a smooth playhead at the configured refresh rate.
+    let mut playback_secs = state.playback_clock.advance(snapshot, frame.dt);
+
     // Drop the pending seek once the snapshot reflects it (or if it never arrives).
-    state.waveform.tick_seek_pending(snapshot);
-    let current_pos_secs = state.waveform.current_position_secs(snapshot);
+    if state.waveform.tick_seek_pending(snapshot) {
+        playback_secs = state.playback_clock.sync_to_snapshot(snapshot);
+    }
+    let current_pos_secs = state.waveform.current_position_secs(playback_secs);
 
     // Row 1: 3-cell fixed layout (Left: Now playing, Center: Transport buttons, Right: Volume + Time)
     let row_height = 54.0_f32;
@@ -622,7 +632,9 @@ pub fn show_control_bar(
 
     // Row 2: Full-width waveform seekbar block under the buttons
     ui.add_space(2.0);
-    state.waveform.show(ui, player, snapshot, tokens);
+    state
+        .waveform
+        .show(ui, player, snapshot, playback_secs, tokens);
 
     settings_clicked
 }
