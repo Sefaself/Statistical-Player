@@ -8,12 +8,51 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::audio::{AudioCommand, AudioEvent, AudioThread};
 use crate::core::session::Session;
 use crate::core::types::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, TrackItem};
+
+/// Bytes read from the start of the next queued track to wake a sleeping HDD.
+const PREFETCH_BYTES: usize = 1024 * 1024;
+
+/// Ensures at most one HDD wake prefetch read runs at a time (avoid parallel disk reads).
+static PREFETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Reads the first ~1 MB of `path` on a background thread to wake a sleeping hard disk.
+/// No decoding is performed and all errors are ignored.
+fn prefetch_next_track_head(path: PathBuf) {
+    if PREFETCH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("hdd-prefetch".to_string())
+        .spawn(move || {
+            use std::io::Read;
+            if let Ok(mut file) = std::fs::File::open(&path) {
+                let mut buf = [0u8; 64 * 1024];
+                let mut remaining = PREFETCH_BYTES;
+                while remaining > 0 {
+                    let want = buf.len().min(remaining);
+                    match file.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => remaining -= n,
+                    }
+                }
+            }
+            PREFETCH_IN_FLIGHT.store(false, Ordering::Release);
+        });
+
+    if spawned.is_err() {
+        PREFETCH_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// Handle for communicating with the player core thread.
 pub struct PlayerHandle {
@@ -203,8 +242,22 @@ impl CoreState {
             start: Duration::ZERO,
             autoplay,
         });
+        if autoplay && let Some(next_track) = self.next_track_to_prefetch(index) {
+            prefetch_next_track_head(next_track.path.clone());
+        }
         self.session_dirty = true;
         self.save_session_now();
+    }
+
+    fn next_track_to_prefetch(&self, current_index: usize) -> Option<&TrackItem> {
+        if self.queue.len() <= 1 {
+            return None;
+        }
+        match self.repeat_mode {
+            RepeatMode::Track => None,
+            RepeatMode::Queue => self.queue.get((current_index + 1) % self.queue.len()),
+            RepeatMode::Off => self.queue.get(current_index + 1),
+        }
     }
 
     fn handle_command(&mut self, cmd: PlayerCommand) -> bool {
