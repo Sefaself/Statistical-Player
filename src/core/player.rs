@@ -107,6 +107,12 @@ struct CoreState {
     coverflow_album_id: Option<i64>,
     /// Last vertical scroll offset of the queue table in logical points.
     queue_scroll_offset: f32,
+    /// Whether `AudioStatus.position()` belongs to the current track.
+    ///
+    /// False while a track is loading or restored-but-not-loaded: until the
+    /// audio thread finishes `Load`, the status still holds the previous track's
+    /// position.
+    position_valid: bool,
     /// Whether the restored current track has not been sent to the audio thread yet.
     ///
     /// Deferring `AudioCommand::Load` until the user presses Play prevents the paused
@@ -147,6 +153,7 @@ impl CoreState {
             coverflow_album_id: None,
             queue_scroll_offset: 0.0,
             restored_needs_load: false,
+            position_valid: false,
             session_dirty: false,
         }
     }
@@ -183,6 +190,7 @@ impl CoreState {
         self.state = PlaybackState::Loading;
         self.error_message = None;
         self.restored_needs_load = false;
+        self.position_valid = false;
 
         let track = &self.queue[index];
         self.format_line = format!("{} • {}", track.artist, track.title);
@@ -334,12 +342,14 @@ impl CoreState {
                     self.current_index = None;
                     self.state = PlaybackState::Stopped;
                     self.restored_needs_load = false;
+                    self.position_valid = false;
                     let _ = self.audio.send(AudioCommand::Stop);
                 } else {
                     let idx = current_index.filter(|&i| i < self.queue.len()).unwrap_or(0);
                     self.current_index = Some(idx);
                     self.current_generation = self.current_generation.wrapping_add(1);
                     self.state = PlaybackState::Paused;
+                    self.position_valid = false;
                     // Defer AudioCommand::Load until Play so the paused audio callback
                     // does not drain the start of the track while sitting idle.
                     self.restored_needs_load = true;
@@ -404,6 +414,7 @@ impl CoreState {
                         if self.state == PlaybackState::Loading {
                             self.state = PlaybackState::Playing;
                         }
+                        self.position_valid = true;
                         self.error_message = None;
                     }
                 }
@@ -487,7 +498,12 @@ impl CoreState {
     }
 
     fn publish_snapshot(&mut self) {
-        let position = if self.state == PlaybackState::Stopped {
+        let position = if matches!(self.state, PlaybackState::Stopped | PlaybackState::Loading)
+            || !self.position_valid
+        {
+            // The audio status still holds the previous track's position until
+            // the audio thread handles Load/Stop. Never expose that stale
+            // position for a new or not-yet-loaded track.
             Duration::ZERO
         } else {
             self.audio.status().position()
@@ -723,6 +739,44 @@ mod tests {
             PlaybackState::Playing
         ));
         assert!(!should_wake_ui(SnapshotChange::None, PlaybackState::Paused));
+    }
+
+    #[test]
+    fn loading_snapshot_does_not_leak_previous_track_position() {
+        let (audio, _null_sink) = AudioThread::spawn_null(48_000).expect("spawn null audio");
+        audio.status().set_position(Duration::from_secs(42));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let slot = Arc::new(std::sync::Mutex::new(Arc::new(PlayerSnapshot::default())));
+        let mut core = CoreState::new(audio, Box::new(|| {}), cmd_rx, Arc::clone(&slot));
+        core.queue = vec![
+            TrackItem::simple(1, PathBuf::from("/fake/old.flac")),
+            TrackItem::simple(2, PathBuf::from("/fake/new.flac")),
+        ];
+        core.current_index = Some(0);
+        core.state = PlaybackState::Playing;
+        core.position_valid = true;
+        core.current_duration = Duration::from_secs(60);
+
+        core.load_track(1, true, false);
+        assert!(!core.position_valid);
+        core.publish_snapshot();
+        let loading = Arc::clone(&*slot.lock().unwrap());
+        assert_eq!(loading.state, PlaybackState::Loading);
+        assert_eq!(loading.current_index, Some(1));
+        assert_eq!(loading.position, Duration::ZERO);
+
+        // Pausing before the audio thread finishes loading must still show zero.
+        core.state = PlaybackState::Paused;
+        core.publish_snapshot();
+        let paused = Arc::clone(&*slot.lock().unwrap());
+        assert_eq!(paused.position, Duration::ZERO);
+
+        core.state = PlaybackState::Playing;
+        core.position_valid = true;
+        core.publish_snapshot();
+        let playing = Arc::clone(&*slot.lock().unwrap());
+        assert_eq!(playing.position, Duration::from_secs(42));
+        drop(cmd_tx);
     }
 
     #[test]
