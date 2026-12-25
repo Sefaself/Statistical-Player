@@ -145,24 +145,36 @@ impl StatisticalPlayerApp {
         self.settings_save_deadline = None;
     }
 
-    fn show_settings_window(&mut self, ctx: &egui::Context, tokens: ThemeTokens) {
+    fn show_settings_window(&mut self, ctx: &egui::Context, _tokens: ThemeTokens) {
         if !self.settings_open {
             return;
         }
-        let mut open = self.settings_open;
-        egui::Window::new("settings")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                self.settings_window_contents(ui, tokens);
-            });
-        self.settings_open = open;
+        let builder = egui::ViewportBuilder::default()
+            .with_title("settings")
+            .with_inner_size([440.0, 460.0])
+            .with_min_inner_size([360.0, 320.0]);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("settings"),
+            builder,
+            |ui, _class| {
+                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                    self.settings_open = false;
+                }
+                let tokens = ThemeTokens::for_theme(ui.ctx().theme());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    self.settings_window_contents(ui, tokens);
+                });
+            },
+        );
     }
 
     fn settings_window_contents(&mut self, ui: &mut egui::Ui, tokens: ThemeTokens) {
-        ui.label(RichText::new("library").strong().color(tokens.primary_text));
+        ui.label(
+            RichText::new("library")
+                .size(15.0)
+                .strong()
+                .color(tokens.primary_text),
+        );
         if self.settings.library_roots.is_empty() {
             ui.label(
                 RichText::new("no library folders added")
@@ -222,6 +234,7 @@ impl StatisticalPlayerApp {
         ui.separator();
         ui.label(
             RichText::new("playback")
+                .size(15.0)
                 .strong()
                 .color(tokens.primary_text),
         );
@@ -259,6 +272,7 @@ impl StatisticalPlayerApp {
         ui.separator();
         ui.label(
             RichText::new("appearance")
+                .size(15.0)
                 .strong()
                 .color(tokens.primary_text),
         );
