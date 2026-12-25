@@ -684,6 +684,23 @@ impl eframe::App for StatisticalPlayerApp {
                                 .color(tokens.secondary_text),
                         );
                     }
+
+                    ui.add_space(12.0);
+                    egui::Frame::new()
+                        .fill(tokens.panel)
+                        .stroke(egui::Stroke::new(1.0, tokens.border))
+                        .corner_radius(egui::CornerRadius::same(22))
+                        .inner_margin(egui::Margin::symmetric(14, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("search (coming soon)")
+                                    .family(egui::FontFamily::Name(
+                                        crate::ui::fonts::GEIST_THIN_ITALIC_FAMILY.into(),
+                                    ))
+                                    .size(15.0)
+                                    .color(tokens.quiet_text),
+                            );
+                        });
                 });
 
                 if self.is_loading {
