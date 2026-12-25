@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.3.0 (2026-12-25), early beta
+
+### Added
+- Stereo VU meter in the control bar (`fl`/`fr` bars) using pre-volume peaks,
+  dB-scaled ballistics, peak hold, and clipping indicators.
+- Background waveform analysis: one-time full-track decoding into 4096
+  min/max buckets, stored in SQLite and served by a single low-priority worker.
+- Waveform seekbar replacing the plain slider: texture-cached mirrored waveform,
+  played/unplayed coloring, hover time tooltip, preview line while dragging,
+  and seek on release.
+- High-DPI waveform rendering at physical pixel resolution.
+- Central playback frame pacing controlled by the new `target_fps` setting
+  (default 60).
+
+### Fixed
+- Waveform requests are keyed by file path, so open-folder queues resolve the
+  correct library track; files outside the library compute without caching or
+  warnings.
+- Dragging the waveform seekbar no longer sends repeated seeks; playback
+  continues undisturbed until release.
+- VU and playhead repainting follow one policy: no duplicate VU timers and no
+  repaints while paused/stopped after the VU has decayed, or while minimized.
+
 ## v0.2.0 (2026-12-24), early beta
 
 ### Added
