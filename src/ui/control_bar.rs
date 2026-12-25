@@ -294,7 +294,7 @@ pub fn show_control_bar(
     snapshot: &PlayerSnapshot,
     state: &mut ControlBarState,
     tokens: ThemeTokens,
-) {
+) -> bool {
     sync_waveform(state, snapshot, ui.ctx());
 
     // VU meter: read callback peaks once per frame and advance ballistics.
@@ -320,8 +320,8 @@ pub fn show_control_bar(
     let gap = 8.0_f32;
     let control_size = Vec2::new(35.0, 35.0);
     let button_spacing = 6.0_f32;
-    // Seven buttons with six gaps; buttons stay centered in the window.
-    let center_w = 7.0 * control_size.x + 6.0 * button_spacing;
+    // Eight buttons with seven gaps; buttons stay centered in the window.
+    let center_w = 8.0 * control_size.x + 7.0 * button_spacing;
     let right_w = 205.0_f32;
     let icon_size = 18.0_f32;
 
@@ -415,7 +415,8 @@ pub fn show_control_bar(
     }
 
     // 2. Center cell: Transport buttons (fixed position, centered, uniform height)
-    // Order: Stop, Restart, Previous, Play/Pause, Next, Randomize, Repeat
+    // Order: Stop, Restart, Previous, Play/Pause, Next, Randomize, Repeat, Settings
+    let mut settings_clicked = false;
     {
         let mut center_ui = ui.new_child(
             UiBuilder::new()
@@ -525,6 +526,19 @@ pub fn show_control_bar(
         {
             let _ = player.send(PlayerCommand::SetRepeat(snapshot.repeat_mode.cycle()));
         }
+
+        if icons::icon_button(
+            &mut center_ui,
+            icons::SETTINGS,
+            control_size,
+            icon_size,
+            tokens.primary_text,
+            "Settings",
+        )
+        .clicked()
+        {
+            settings_clicked = true;
+        }
     }
 
     // 3. Right cell: Volume + Mute toggle and m:ss / m:ss time readout
@@ -609,6 +623,8 @@ pub fn show_control_bar(
     // Row 2: Full-width waveform seekbar block under the buttons
     ui.add_space(2.0);
     state.waveform.show(ui, player, snapshot, tokens);
+
+    settings_clicked
 }
 
 #[cfg(test)]

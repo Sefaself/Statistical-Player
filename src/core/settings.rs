@@ -73,6 +73,18 @@ fn default_target_fps() -> u32 {
     60
 }
 
+/// Selectable playback UI frame-rate targets.
+pub const TARGET_FPS_OPTIONS: [u32; 3] = [30, 60, 120];
+
+/// Maps any stored frame-rate value to the nearest selectable target.
+pub fn target_fps_choice(fps: u32) -> u32 {
+    match fps {
+        0..=45 => 30,
+        46..=90 => 60,
+        _ => 120,
+    }
+}
+
 impl Settings {
     /// Returns project directory resolver (`directories::ProjectDirs`).
     pub fn project_dirs() -> Option<ProjectDirs> {

@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{CentralPanel, RichText, containers::panel::Panel};
 
+use crate::core::settings::{TARGET_FPS_OPTIONS, target_fps_choice};
 use crate::core::{
     PlayerCommand, PlayerHandle, PlayerSnapshot, Session, Settings, ThemeSetting, TrackItem,
 };
@@ -29,6 +31,8 @@ enum FolderPickMode {
     AddLibraryRoot,
 }
 
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
 enum LibraryScanEvent {
     InitialAlbums(Vec<AlbumRow>),
     Progress(ScanProgress),
@@ -38,6 +42,9 @@ enum LibraryScanEvent {
 
 pub struct StatisticalPlayerApp {
     settings: Settings,
+    settings_open: bool,
+    settings_dirty: bool,
+    settings_save_deadline: Option<Instant>,
     player: PlayerHandle,
     snapshot: Arc<PlayerSnapshot>,
     control_bar: ControlBarState,
@@ -80,6 +87,9 @@ impl StatisticalPlayerApp {
 
         let mut app = Self {
             settings,
+            settings_open: false,
+            settings_dirty: false,
+            settings_save_deadline: None,
             player,
             snapshot,
             control_bar: ControlBarState::default(),
@@ -110,6 +120,160 @@ impl StatisticalPlayerApp {
         app.start_session_restore(&cc.egui_ctx);
 
         app
+    }
+
+    fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+        self.settings_save_deadline = Some(Instant::now() + SETTINGS_SAVE_DEBOUNCE);
+    }
+
+    fn flush_settings_if_due(&mut self, ctx: &egui::Context) {
+        if !self.settings_dirty {
+            return;
+        }
+        if let Some(deadline) = self.settings_save_deadline {
+            let now = Instant::now();
+            if now < deadline {
+                ctx.request_repaint_after(deadline - now);
+                return;
+            }
+        }
+        if let Err(err) = self.settings.save() {
+            tracing::warn!("Failed to save settings: {err}");
+        }
+        self.settings_dirty = false;
+        self.settings_save_deadline = None;
+    }
+
+    fn show_settings_window(&mut self, ctx: &egui::Context, tokens: ThemeTokens) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        egui::Window::new("settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                self.settings_window_contents(ui, tokens);
+            });
+        self.settings_open = open;
+    }
+
+    fn settings_window_contents(&mut self, ui: &mut egui::Ui, tokens: ThemeTokens) {
+        ui.label(RichText::new("library").strong().color(tokens.primary_text));
+        if self.settings.library_roots.is_empty() {
+            ui.label(
+                RichText::new("no library folders added")
+                    .size(12.0)
+                    .color(tokens.secondary_text),
+            );
+        } else {
+            let mut remove_root = None;
+            egui::ScrollArea::vertical()
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    for (index, root) in self.settings.library_roots.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(root.display().to_string());
+                            if ui
+                                .add_enabled(!self.is_scanning_library, egui::Button::new("remove"))
+                                .clicked()
+                            {
+                                remove_root = Some(index);
+                            }
+                        });
+                    }
+                });
+            if let Some(index) = remove_root {
+                self.settings.library_roots.remove(index);
+                self.mark_settings_dirty();
+                self.start_library_scan(ui.ctx());
+            }
+        }
+
+        let library_busy = self.is_scanning_library;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!library_busy, egui::Button::new("add folder"))
+                .clicked()
+            {
+                self.start_folder_picker(FolderPickMode::AddLibraryRoot, ui.ctx());
+            }
+            if ui
+                .add_enabled(!library_busy, egui::Button::new("rescan"))
+                .clicked()
+            {
+                self.start_library_scan(ui.ctx());
+            }
+        });
+
+        if self.is_scanning_library {
+            let msg = match self.scan_progress {
+                Some(p) if p.files_total > 0 => {
+                    format!("scanning {}/{}...", p.files_scanned, p.files_total)
+                }
+                _ => "scanning library...".to_string(),
+            };
+            ui.label(RichText::new(msg).size(12.0).color(tokens.secondary_text));
+        }
+
+        ui.separator();
+        ui.label(
+            RichText::new("playback")
+                .strong()
+                .color(tokens.primary_text),
+        );
+        if ui
+            .checkbox(
+                &mut self.settings.follow_playing_track,
+                "follow playing track",
+            )
+            .changed()
+        {
+            self.mark_settings_dirty();
+        }
+
+        let normalized_fps = target_fps_choice(self.settings.target_fps);
+        if normalized_fps != self.settings.target_fps {
+            self.settings.target_fps = normalized_fps;
+            self.mark_settings_dirty();
+        }
+        let mut target_fps = self.settings.target_fps;
+        ui.horizontal(|ui| {
+            ui.label("target fps");
+            egui::ComboBox::from_id_salt("settings_target_fps")
+                .selected_text(format!("{target_fps} fps"))
+                .show_ui(ui, |ui| {
+                    for option in TARGET_FPS_OPTIONS {
+                        ui.selectable_value(&mut target_fps, option, format!("{option} fps"));
+                    }
+                });
+        });
+        if target_fps != self.settings.target_fps {
+            self.settings.target_fps = target_fps;
+            self.mark_settings_dirty();
+        }
+
+        ui.separator();
+        ui.label(
+            RichText::new("appearance")
+                .strong()
+                .color(tokens.primary_text),
+        );
+        let mut theme = self.settings.theme;
+        ui.horizontal(|ui| {
+            ui.label("theme");
+            ui.selectable_value(&mut theme, ThemeSetting::System, "system");
+            ui.selectable_value(&mut theme, ThemeSetting::Dark, "dark");
+            ui.selectable_value(&mut theme, ThemeSetting::Light, "light");
+        });
+        if theme != self.settings.theme {
+            self.settings.theme = theme;
+            apply_theme_preference(ui.ctx(), theme);
+            self.mark_settings_dirty();
+        }
     }
 
     fn start_session_restore(&mut self, ctx: &egui::Context) {
@@ -307,7 +471,7 @@ impl StatisticalPlayerApp {
                     Some(FolderPickMode::AddLibraryRoot) => {
                         if !self.settings.library_roots.contains(&folder) {
                             self.settings.library_roots.push(folder);
-                            let _ = self.settings.save();
+                            self.mark_settings_dirty();
                         }
                         self.start_library_scan(ctx);
                     }
@@ -451,7 +615,7 @@ impl eframe::App for StatisticalPlayerApp {
         let current_theme = ui.ctx().theme();
         let tokens = ThemeTokens::for_theme(current_theme);
 
-        // Top bar: App title, Open folder button, and Theme toggle
+        // Top bar: App title, Open folder button, and library status
         Panel::top("top_panel").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -465,17 +629,6 @@ impl eframe::App for StatisticalPlayerApp {
                 ui.add_space(12.0);
                 if ui.button("open folder").clicked() {
                     self.start_folder_picker(FolderPickMode::OpenFolder, ui.ctx());
-                }
-
-                if ui.button("add folder").clicked() {
-                    self.start_folder_picker(FolderPickMode::AddLibraryRoot, ui.ctx());
-                }
-
-                if ui
-                    .add_enabled(!self.is_scanning_library, egui::Button::new("rescan"))
-                    .clicked()
-                {
-                    self.start_library_scan(ui.ctx());
                 }
 
                 if self.is_scanning_library {
@@ -493,24 +646,6 @@ impl eframe::App for StatisticalPlayerApp {
                             .color(tokens.secondary_text),
                     );
                 }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let next_theme = match self.settings.theme {
-                        ThemeSetting::System => "Theme: System",
-                        ThemeSetting::Dark => "Theme: Dark",
-                        ThemeSetting::Light => "Theme: Light",
-                    };
-
-                    if ui.button(next_theme).clicked() {
-                        self.settings.theme = match self.settings.theme {
-                            ThemeSetting::System => ThemeSetting::Dark,
-                            ThemeSetting::Dark => ThemeSetting::Light,
-                            ThemeSetting::Light => ThemeSetting::System,
-                        };
-                        apply_theme_preference(ui.ctx(), self.settings.theme);
-                        let _ = self.settings.save();
-                    }
-                });
             });
 
             if self.is_loading {
@@ -527,13 +662,15 @@ impl eframe::App for StatisticalPlayerApp {
         // Bottom control bar
         Panel::bottom("bottom_bar").min_size(156.0).show(ui, |ui| {
             ui.add_space(4.0);
-            show_control_bar(
+            if show_control_bar(
                 ui,
                 &self.player,
                 &self.snapshot,
                 &mut self.control_bar,
                 tokens,
-            );
+            ) {
+                self.settings_open = true;
+            }
             ui.add_space(4.0);
         });
 
@@ -564,7 +701,9 @@ impl eframe::App for StatisticalPlayerApp {
                 if self.albums.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("click \"open folder\" or \"add folder\" to load music.")
+                            RichText::new(
+                                "click \"open folder\" to load music, or add a library folder in settings.",
+                            )
                                 .size(14.0)
                                 .color(tokens.secondary_text),
                         );
@@ -623,11 +762,14 @@ impl eframe::App for StatisticalPlayerApp {
                 });
         }
 
+        self.show_settings_window(ui.ctx(), tokens);
+
         if let Some(start) = frame_start {
             self.debug_overlay.record_frame_time(start.elapsed());
         }
         self.debug_overlay
             .update_and_draw(ui, &self.player, &self.snapshot, tokens);
+        self.flush_settings_if_due(ui.ctx());
 
         // Single playback frame cadence: drive playing UI and VU decay here.
         let frame_interval =
