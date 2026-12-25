@@ -747,113 +747,127 @@ impl eframe::App for StatisticalPlayerApp {
                     .inner_margin(egui::Margin::same(gutter)),
             )
             .show(ui, |ui| {
-                let total_size = ui.available_size();
+                let total_rect = ui.available_rect_before_wrap();
+                let total_size = total_rect.size();
                 let left_w = ((total_size.x - ThemeTokens::GUTTER) * 0.40)
                     .clamp(320.0, (total_size.x - ThemeTokens::GUTTER).max(320.0));
                 let right_w = (total_size.x - left_w - ThemeTokens::GUTTER).max(0.0);
+                let left_rect =
+                    egui::Rect::from_min_size(total_rect.min, egui::vec2(left_w, total_size.y));
+                let right_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        total_rect.left() + left_w + ThemeTokens::GUTTER,
+                        total_rect.top(),
+                    ),
+                    egui::vec2(right_w, total_size.y),
+                );
+                let base_clip_rect = ui.clip_rect();
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = ThemeTokens::GUTTER;
+                // Use fixed-size child columns and clip them. The queue table has its own
+                // minimum column widths; without clipping it would widen the left column and
+                // push the coverflow past the right edge of small windows.
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("central_left_column")
+                        .max_rect(left_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                left_ui.set_clip_rect(left_rect.intersect(base_clip_rect));
 
-                    // Left column: Queue block
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, total_size.y),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            let tracks_to_show = if self.display_core_queue {
-                                &self.snapshot.queue
-                            } else {
-                                &self.ui_tracks
-                            };
+                // Left column: Queue block
+                let tracks_to_show = if self.display_core_queue {
+                    &self.snapshot.queue
+                } else {
+                    &self.ui_tracks
+                };
 
-                            block_frame(tokens).show(ui, |ui| {
-                                ui.set_min_size(ui.available_size());
-                                if tracks_to_show.is_empty() && !self.is_loading {
-                                    if self.albums.is_empty() {
-                                        ui.centered_and_justified(|ui| {
-                                            ui.label(
-                                                RichText::new(
-                                                    "click \"open folder\" to load music, or add a library folder in settings.",
-                                                )
-                                                .size(14.0)
-                                                .color(tokens.secondary_text),
-                                            );
-                                        });
-                                    }
-                                    return;
-                                }
-
-                                let playing_index = if self.display_core_queue {
-                                    self.snapshot.current_index
-                                } else {
-                                    None
-                                };
-
-                                if let Some(clicked_row) = show_queue_table(
-                                    ui,
-                                    tracks_to_show,
-                                    playing_index,
-                                    self.queue_generation,
-                                    self.settings.follow_playing_track,
-                                    &mut self.queue_table,
-                                    tokens,
-                                ) {
-                                    if !self.display_core_queue {
-                                        let _ = self.player.send(PlayerCommand::ReplaceQueue(
-                                            self.ui_tracks.clone(),
-                                        ));
-                                        if clicked_row != 0 {
-                                            let _ = self
-                                                .player
-                                                .send(PlayerCommand::PlayIndex(clicked_row));
-                                        }
-                                        self.display_core_queue = true;
-                                    } else {
-                                        let _ =
-                                            self.player.send(PlayerCommand::PlayIndex(clicked_row));
-                                    }
-                                }
+                block_frame(tokens).show(&mut left_ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    if tracks_to_show.is_empty() && !self.is_loading {
+                        if self.albums.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "click \"open folder\" to load music, or add a library folder in settings.",
+                                    )
+                                    .size(14.0)
+                                    .color(tokens.secondary_text),
+                                );
                             });
-                        },
-                    );
+                        }
+                        return;
+                    }
 
-                    // Right column: Coverflow (top, single rounded box) + reserved block (bottom)
-                    if right_w > 0.0 {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(right_w, total_size.y),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = ThemeTokens::GUTTER;
+                    let playing_index = if self.display_core_queue {
+                        self.snapshot.current_index
+                    } else {
+                        None
+                    };
 
-                                if !self.albums.is_empty() {
-                                    if let Some(album_id) =
-                                        show_coverflow(ui, &self.albums, &mut self.coverflow, tokens)
-                                        && let Ok(conn) = open_default_db()
-                                        && let Ok(tracks) = load_album_tracks(&conn, album_id)
-                                        && !tracks.is_empty()
-                                    {
-                                        let _ =
-                                            self.player.send(PlayerCommand::ReplaceQueue(tracks));
-                                        self.display_core_queue = true;
-                                        self.queue_generation += 1;
-                                    }
-                                    self.sync_ui_session();
-                                }
-
-                                // Reserved bottom-right block for future elements
-                                let remaining_h = ui.available_height().max(0.0);
-                                if remaining_h > 0.0 {
-                                    block_frame(tokens).show(ui, |ui| {
-                                        ui.set_min_size(egui::vec2(
-                                            ui.available_width(),
-                                            (remaining_h - 22.0).max(0.0),
-                                        ));
-                                    });
-                                }
-                            },
-                        );
+                    if let Some(clicked_row) = show_queue_table(
+                        ui,
+                        tracks_to_show,
+                        playing_index,
+                        self.queue_generation,
+                        self.settings.follow_playing_track,
+                        &mut self.queue_table,
+                        tokens,
+                    ) {
+                        if !self.display_core_queue {
+                            let _ = self
+                                .player
+                                .send(PlayerCommand::ReplaceQueue(self.ui_tracks.clone()));
+                            if clicked_row != 0 {
+                                let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
+                            }
+                            self.display_core_queue = true;
+                        } else {
+                            let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
+                        }
                     }
                 });
+
+                // Right column: Coverflow (top, single rounded box) + reserved block (bottom)
+                if right_w > 0.0 {
+                    let mut right_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("central_right_column")
+                            .max_rect(right_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    right_ui.set_clip_rect(right_rect.intersect(base_clip_rect));
+                    right_ui.spacing_mut().item_spacing.y = ThemeTokens::GUTTER;
+
+                    if !self.albums.is_empty() {
+                        if let Some(album_id) = show_coverflow(
+                            &mut right_ui,
+                            &self.albums,
+                            &mut self.coverflow,
+                            tokens,
+                        ) && let Ok(conn) = open_default_db()
+                            && let Ok(tracks) = load_album_tracks(&conn, album_id)
+                            && !tracks.is_empty()
+                        {
+                            let _ = self.player.send(PlayerCommand::ReplaceQueue(tracks));
+                            self.display_core_queue = true;
+                            self.queue_generation += 1;
+                        }
+                        self.sync_ui_session();
+                    }
+
+                    // Reserved bottom-right block for future elements
+                    let remaining_h = right_ui.available_height().max(0.0);
+                    if remaining_h > 0.0 {
+                        block_frame(tokens).show(&mut right_ui, |ui| {
+                            ui.set_min_size(egui::vec2(
+                                ui.available_width(),
+                                (remaining_h - 22.0).max(0.0),
+                            ));
+                        });
+                    }
+                }
+
+                ui.advance_cursor_after_rect(total_rect);
             });
 
         if is_hovering_files {

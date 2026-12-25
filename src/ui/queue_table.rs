@@ -21,6 +21,7 @@ pub struct QueueTableState {
     last_scroll_offset: Option<f32>,
     pending_scroll_offset: Option<f32>,
     last_manual_scroll: Option<Instant>,
+    last_available_width: Option<f32>,
 }
 
 impl QueueTableState {
@@ -83,18 +84,29 @@ pub fn show_queue_table(
         state.last_current_index = current_index;
     }
 
+    let available_width = ui.available_width();
+    let width_changed = state
+        .last_available_width
+        .is_some_and(|previous| (previous - available_width).abs() > 0.5);
+    state.last_available_width = Some(available_width);
+
     let mut builder = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
         .animate_scrolling(false)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::exact(28.0)) // Playing marker
-        .column(Column::exact(44.0)) // Track #
-        .column(Column::remainder().at_least(160.0).clip(true)) // Title
-        .column(Column::initial(180.0).at_least(100.0).clip(true)) // Artist
-        .column(Column::exact(52.0)) // Year
-        .column(Column::exact(60.0)); // Length
+        .column(Column::exact(24.0)) // Playing marker
+        .column(Column::exact(32.0)) // Track #
+        .column(Column::remainder().at_least(48.0).clip(true)) // Title
+        .column(Column::remainder().at_least(48.0).clip(true)) // Artist
+        .column(Column::exact(42.0)) // Year
+        .column(Column::exact(54.0)); // Length
+    if width_changed {
+        // Recompute columns from the new width instead of keeping stale widths
+        // from before the window was resized.
+        builder.reset();
+    }
 
     if reset_scroll {
         let offset = state.pending_scroll_offset.take().unwrap_or(0.0);
