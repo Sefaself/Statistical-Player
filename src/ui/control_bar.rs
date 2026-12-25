@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{
-    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Mesh,
-    Painter, Rect, RichText, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
-    UiBuilder, Vec2, epaint::RectShape, pos2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Painter,
+    Rect, RichText, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+    epaint::RectShape, pos2,
 };
 
 use crate::core::{
@@ -350,88 +350,48 @@ fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
     clamp_for_white_text(best_color)
 }
 
-/// Draws a rounded horizontal 3-stop gradient (left -> mid at 45% -> right)
-/// using a vertex-colored mesh and a 1 px border.
+/// Builds a 256x1 horizontal gradient image: `tint` at 0%, 45/55 mix with
+/// `#262626` at 45%, and `#262626` at 100%.
+fn control_bar_gradient_image(tint: Color32) -> ColorImage {
+    const TEXELS: usize = 256;
+    let mid = mix_color(tint, GRADIENT_BASE_DARK, GRADIENT_MID_STOP);
+    let pixels = (0..TEXELS)
+        .map(|i| {
+            let t = i as f32 / (TEXELS - 1) as f32;
+            if t <= GRADIENT_MID_STOP {
+                mix_color(tint, mid, t / GRADIENT_MID_STOP)
+            } else {
+                mix_color(
+                    mid,
+                    GRADIENT_BASE_DARK,
+                    (t - GRADIENT_MID_STOP) / (1.0 - GRADIENT_MID_STOP),
+                )
+            }
+        })
+        .collect();
+    ColorImage::new([TEXELS, 1], pixels)
+}
+
+/// Draws a smoothly antialiased rounded horizontal 3-stop gradient block using
+/// a 1D gradient texture on `RectShape` (same technique as the VU meter).
 fn draw_control_bar_background(
+    ctx: &egui::Context,
     painter: &Painter,
     rect: Rect,
     tint: Color32,
     border: Color32,
-    mask_bg: Color32,
     radius: u8,
 ) {
-    let mid_color = mix_color(tint, GRADIENT_BASE_DARK, GRADIENT_MID_STOP);
-    let mid_x = rect.left() + rect.width() * GRADIENT_MID_STOP;
-
-    let mut mesh = Mesh::default();
-    let idx = mesh.vertices.len() as u32;
-    // Left -> mid segment
-    mesh.colored_vertex(pos2(rect.left(), rect.top()), tint);
-    mesh.colored_vertex(pos2(mid_x, rect.top()), mid_color);
-    mesh.colored_vertex(pos2(mid_x, rect.bottom()), mid_color);
-    mesh.colored_vertex(pos2(rect.left(), rect.bottom()), tint);
-    mesh.add_triangle(idx, idx + 1, idx + 2);
-    mesh.add_triangle(idx, idx + 2, idx + 3);
-    // Mid -> right segment
-    mesh.colored_vertex(pos2(rect.right(), rect.top()), GRADIENT_BASE_DARK);
-    mesh.colored_vertex(pos2(rect.right(), rect.bottom()), GRADIENT_BASE_DARK);
-    mesh.add_triangle(idx + 1, idx + 4, idx + 5);
-    mesh.add_triangle(idx + 1, idx + 5, idx + 2);
-
-    painter.add(mesh);
-    // Cover the four sharp mesh corners with background-colored corner masks
-    // so the gradient stays cleanly inside the rounded border.
-    let r = radius as f32;
-    let segments = 8usize;
-    let corners = [
-        (
-            pos2(rect.left(), rect.top()),
-            pos2(rect.left() + r, rect.top() + r),
-            std::f32::consts::PI,
-            std::f32::consts::FRAC_PI_2 * 3.0,
-        ),
-        (
-            pos2(rect.right(), rect.top()),
-            pos2(rect.right() - r, rect.top() + r),
-            std::f32::consts::FRAC_PI_2 * 3.0,
-            std::f32::consts::TAU,
-        ),
-        (
-            pos2(rect.right(), rect.bottom()),
-            pos2(rect.right() - r, rect.bottom() - r),
-            0.0,
-            std::f32::consts::FRAC_PI_2,
-        ),
-        (
-            pos2(rect.left(), rect.bottom()),
-            pos2(rect.left() + r, rect.bottom() - r),
-            std::f32::consts::FRAC_PI_2,
-            std::f32::consts::PI,
-        ),
-    ];
-    for (corner, center, a0, a1) in corners {
-        let mut mask = Mesh::default();
-        mask.colored_vertex(corner, mask_bg);
-        for i in 0..=segments {
-            let t = i as f32 / segments as f32;
-            let angle = a0 + (a1 - a0) * t;
-            mask.colored_vertex(
-                pos2(center.x + angle.cos() * r, center.y + angle.sin() * r),
-                mask_bg,
-            );
-        }
-        for i in 0..segments {
-            mask.add_triangle(0, (i + 1) as u32, (i + 2) as u32);
-        }
-        painter.add(mask);
-    }
-
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(radius),
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
+    let corner = CornerRadius::same(radius);
+    let tex = ctx.load_texture_cached(
+        "statistical_player_control_bar_gradient",
+        Id::unique(("control_bar_grad", tint.r(), tint.g(), tint.b())),
+        control_bar_gradient_image(tint),
+        TextureOptions::LINEAR,
     );
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.add(RectShape::filled(rect, corner, Color32::WHITE).with_texture(tex.id(), uv));
+    painter.rect_stroke(rect, corner, Stroke::new(1.0, border), StrokeKind::Inside);
 }
 
 fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -590,11 +550,11 @@ pub fn show_control_bar(
         .1;
     let bar_tint = state.tint_color;
     draw_control_bar_background(
+        ui.ctx(),
         ui.painter(),
         bar_rect,
         bar_tint,
         tokens.border,
-        tokens.window_background,
         ThemeTokens::OUTER_RADIUS,
     );
     let avail_rect = bar_rect.shrink2(Vec2::new(12.0, 8.0));
