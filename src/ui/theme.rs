@@ -5,37 +5,54 @@
 use crate::core::ThemeSetting;
 use egui::{Color32, Stroke, Theme, ThemePreference, Visuals};
 
-/// Theme color tokens as defined in Section 10 of ROADMAP.md.
+/// Theme color tokens as defined in `docs/UI-DESIGN.md` section 4 (dark) and
+/// `docs/ROADMAP.md` section 10 (light).
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     pub window_background: Color32,
     pub panel: Color32,
+    pub inset: Color32,
+    pub border: Color32,
     pub raised: Color32,
     pub primary_text: Color32,
     pub secondary_text: Color32,
+    pub quiet_text: Color32,
     pub accent: Color32,
     pub waveform_unplayed: Color32,
 }
 
 impl ThemeTokens {
-    /// Dark mode color palette.
+    /// Outer rounded block corner radius (px) per UI-DESIGN.md section 3.
+    pub const OUTER_RADIUS: u8 = 16;
+    /// Inner element corner radius (px) per UI-DESIGN.md section 3.
+    pub const INNER_RADIUS: u8 = 10;
+    /// Gutter and window padding (px) per UI-DESIGN.md section 3.
+    pub const GUTTER: f32 = 10.0;
+
+    /// Dark mode color palette (UI-DESIGN.md section 4).
     pub const DARK: Self = Self {
-        window_background: Color32::from_rgb(0x18, 0x18, 0x18),
+        window_background: Color32::from_rgb(0x12, 0x12, 0x12),
         panel: Color32::from_rgb(0x1f, 0x1f, 0x1f),
-        raised: Color32::from_rgb(0x2a, 0x2a, 0x2a),
+        inset: Color32::from_rgb(0x18, 0x18, 0x18),
+        border: Color32::from_rgb(0x2e, 0x2e, 0x2e),
+        raised: Color32::from_rgb(0x33, 0x33, 0x33),
         primary_text: Color32::from_rgb(0xe8, 0xe8, 0xe8),
         secondary_text: Color32::from_rgb(0xa0, 0xa0, 0xa0),
+        quiet_text: Color32::from_rgb(0x8a, 0x8a, 0x8a),
         accent: Color32::from_rgb(0x4f, 0xa3, 0xff),
         waveform_unplayed: Color32::from_rgb(0x8a, 0x8a, 0x8a),
     };
 
-    /// Light mode color palette.
+    /// Light mode color palette (kept from existing ROADMAP.md tokens).
     pub const LIGHT: Self = Self {
         window_background: Color32::from_rgb(0xf4, 0xf5, 0xf7),
         panel: Color32::from_rgb(0xff, 0xff, 0xff),
+        inset: Color32::from_rgb(0xee, 0xf0, 0xf3),
+        border: Color32::from_rgb(0xd0, 0xd4, 0xdc),
         raised: Color32::from_rgb(0xe9, 0xeb, 0xef),
         primary_text: Color32::from_rgb(0x1b, 0x1d, 0x21),
         secondary_text: Color32::from_rgb(0x5b, 0x62, 0x70),
+        quiet_text: Color32::from_rgb(0x6e, 0x75, 0x82),
         accent: Color32::from_rgb(0x1a, 0x73, 0xe8),
         waveform_unplayed: Color32::from_rgb(0x9a, 0xa0, 0xaa),
     };

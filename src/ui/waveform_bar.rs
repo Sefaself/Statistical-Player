@@ -18,8 +18,8 @@ use crate::core::{PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot};
 use crate::ui::theme::ThemeTokens;
 
 const BLOCK_HEIGHT: f32 = 84.0;
-const BLOCK_CORNER: u8 = 12;
-const WAVE_PADDING_X: f32 = 6.0;
+const BLOCK_CORNER: u8 = ThemeTokens::OUTER_RADIUS;
+const WAVE_PADDING_X: f32 = 8.0;
 const WAVE_PADDING_Y: f32 = 8.0;
 
 const UNPLAYED_COLOR: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
@@ -241,16 +241,8 @@ impl WaveformBarState {
         let (block_rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), BLOCK_HEIGHT), sense);
         let painter = ui.painter();
-        let block_bg = if ui.visuals().dark_mode {
-            Color32::from_rgb(0x2a, 0x2a, 0x2a)
-        } else {
-            Color32::from_rgb(0xe8, 0xea, 0xef)
-        };
-        let border = if ui.visuals().dark_mode {
-            Color32::from_rgb(0x46, 0x46, 0x46)
-        } else {
-            Color32::from_rgb(0xc4, 0xc8, 0xd0)
-        };
+        let block_bg = tokens.panel;
+        let border = tokens.border;
         let corner = CornerRadius::same(BLOCK_CORNER);
         painter.rect_filled(block_rect, corner, block_bg);
         painter.rect_stroke(

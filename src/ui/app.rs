@@ -637,135 +637,167 @@ impl eframe::App for StatisticalPlayerApp {
 
         let current_theme = ui.ctx().theme();
         let tokens = ThemeTokens::for_theme(current_theme);
+        let gutter = ThemeTokens::GUTTER as i8;
+        let block_frame = |tokens: ThemeTokens| {
+            egui::Frame::new()
+                .fill(tokens.panel)
+                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .corner_radius(egui::CornerRadius::same(ThemeTokens::OUTER_RADIUS))
+                .inner_margin(egui::Margin::same(10))
+        };
 
         // Top bar: App title, Open folder button, and library status
-        Panel::top("top_panel").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new("statistical player")
-                        .family(egui::FontFamily::Name(
-                            crate::ui::fonts::GEIST_BOLD_FAMILY.into(),
-                        ))
-                        .size(16.0)
-                        .color(tokens.primary_text),
-                );
+        Panel::top("top_panel")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.window_background)
+                    .inner_margin(egui::Margin::symmetric(gutter, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(
+                        RichText::new("statistical player")
+                            .family(egui::FontFamily::Name(
+                                crate::ui::fonts::GEIST_BOLD_FAMILY.into(),
+                            ))
+                            .size(16.0)
+                            .color(tokens.primary_text),
+                    );
 
-                ui.add_space(12.0);
-                if ui.button("open folder").clicked() {
-                    self.start_folder_picker(FolderPickMode::OpenFolder, ui.ctx());
-                }
+                    ui.add_space(12.0);
+                    if ui.button("open folder").clicked() {
+                        self.start_folder_picker(FolderPickMode::OpenFolder, ui.ctx());
+                    }
 
-                if self.is_scanning_library {
-                    let msg = match self.scan_progress {
-                        Some(p) if p.files_total > 0 => {
-                            format!("scanning {}/{}...", p.files_scanned, p.files_total)
-                        }
-                        _ => "scanning library...".to_string(),
-                    };
-                    ui.label(RichText::new(msg).size(12.0).color(tokens.secondary_text));
-                } else if !self.albums.is_empty() {
+                    if self.is_scanning_library {
+                        let msg = match self.scan_progress {
+                            Some(p) if p.files_total > 0 => {
+                                format!("scanning {}/{}...", p.files_scanned, p.files_total)
+                            }
+                            _ => "scanning library...".to_string(),
+                        };
+                        ui.label(RichText::new(msg).size(12.0).color(tokens.secondary_text));
+                    } else if !self.albums.is_empty() {
+                        ui.label(
+                            RichText::new(format!("{} albums", self.albums.len()))
+                                .size(12.0)
+                                .color(tokens.secondary_text),
+                        );
+                    }
+                });
+
+                if self.is_loading {
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format!("{} albums", self.albums.len()))
+                        RichText::new(format!("Loading {} tracks...", self.ui_tracks.len()))
                             .size(12.0)
                             .color(tokens.secondary_text),
                     );
                 }
             });
 
-            if self.is_loading {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("Loading {} tracks...", self.ui_tracks.len()))
-                        .size(12.0)
-                        .color(tokens.secondary_text),
-                );
-            }
-            ui.add_space(4.0);
-        });
-
-        // Bottom control bar
-        Panel::bottom("bottom_bar").min_size(156.0).show(ui, |ui| {
-            ui.add_space(4.0);
-            if show_control_bar(
-                ui,
-                &self.player,
-                &self.snapshot,
-                &mut self.control_bar,
-                frame,
-                tokens,
-            ) {
-                self.settings_open = true;
-            }
-            ui.add_space(4.0);
-        });
-
-        // Central content area: flat coverflow + virtualized queue table
-        CentralPanel::default().show(ui, |ui| {
-            if !self.albums.is_empty() {
-                if let Some(album_id) =
-                    show_coverflow(ui, &self.albums, &mut self.coverflow, tokens)
-                    && let Ok(conn) = open_default_db()
-                    && let Ok(tracks) = load_album_tracks(&conn, album_id)
-                    && !tracks.is_empty()
-                {
-                    let _ = self.player.send(PlayerCommand::ReplaceQueue(tracks));
-                    self.display_core_queue = true;
-                    self.queue_generation += 1;
+        // Bottom control bar + waveform seekbar (each is its own rounded block)
+        Panel::bottom("bottom_bar")
+            .min_size(156.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.window_background)
+                    .inner_margin(egui::Margin {
+                        left: gutter,
+                        right: gutter,
+                        top: 0,
+                        bottom: gutter,
+                    }),
+            )
+            .show(ui, |ui| {
+                if show_control_bar(
+                    ui,
+                    &self.player,
+                    &self.snapshot,
+                    &mut self.control_bar,
+                    frame,
+                    tokens,
+                ) {
+                    self.settings_open = true;
                 }
-                self.sync_ui_session();
-                ui.add_space(8.0);
-            }
+            });
 
-            let tracks_to_show = if self.display_core_queue {
-                &self.snapshot.queue
-            } else {
-                &self.ui_tracks
-            };
-
-            if tracks_to_show.is_empty() && !self.is_loading {
-                if self.albums.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "click \"open folder\" to load music, or add a library folder in settings.",
-                            )
-                                .size(14.0)
-                                .color(tokens.secondary_text),
-                        );
+        // Central content area: flat coverflow + virtualized queue table in rounded blocks
+        CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.window_background)
+                    .inner_margin(egui::Margin::same(gutter)),
+            )
+            .show(ui, |ui| {
+                if !self.albums.is_empty() {
+                    block_frame(tokens).show(ui, |ui| {
+                        if let Some(album_id) =
+                            show_coverflow(ui, &self.albums, &mut self.coverflow, tokens)
+                            && let Ok(conn) = open_default_db()
+                            && let Ok(tracks) = load_album_tracks(&conn, album_id)
+                            && !tracks.is_empty()
+                        {
+                            let _ = self.player.send(PlayerCommand::ReplaceQueue(tracks));
+                            self.display_core_queue = true;
+                            self.queue_generation += 1;
+                        }
+                        self.sync_ui_session();
                     });
+                    ui.add_space(ThemeTokens::GUTTER);
                 }
-                return;
-            }
 
-            let playing_index = if self.display_core_queue {
-                self.snapshot.current_index
-            } else {
-                None
-            };
-
-            if let Some(clicked_row) = show_queue_table(
-                ui,
-                tracks_to_show,
-                playing_index,
-                self.queue_generation,
-                self.settings.follow_playing_track,
-                &mut self.queue_table,
-                tokens,
-            ) {
-                if !self.display_core_queue {
-                    let _ = self
-                        .player
-                        .send(PlayerCommand::ReplaceQueue(self.ui_tracks.clone()));
-                    if clicked_row != 0 {
-                        let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
-                    }
-                    self.display_core_queue = true;
+                let tracks_to_show = if self.display_core_queue {
+                    &self.snapshot.queue
                 } else {
-                    let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
-                }
-            }
-        });
+                    &self.ui_tracks
+                };
+
+                block_frame(tokens).show(ui, |ui| {
+                    if tracks_to_show.is_empty() && !self.is_loading {
+                        if self.albums.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "click \"open folder\" to load music, or add a library folder in settings.",
+                                    )
+                                    .size(14.0)
+                                    .color(tokens.secondary_text),
+                                );
+                            });
+                        }
+                        return;
+                    }
+
+                    let playing_index = if self.display_core_queue {
+                        self.snapshot.current_index
+                    } else {
+                        None
+                    };
+
+                    if let Some(clicked_row) = show_queue_table(
+                        ui,
+                        tracks_to_show,
+                        playing_index,
+                        self.queue_generation,
+                        self.settings.follow_playing_track,
+                        &mut self.queue_table,
+                        tokens,
+                    ) {
+                        if !self.display_core_queue {
+                            let _ = self
+                                .player
+                                .send(PlayerCommand::ReplaceQueue(self.ui_tracks.clone()));
+                            if clicked_row != 0 {
+                                let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
+                            }
+                            self.display_core_queue = true;
+                        } else {
+                            let _ = self.player.send(PlayerCommand::PlayIndex(clicked_row));
+                        }
+                    }
+                });
+            });
 
         if is_hovering_files {
             egui::Area::new(ui.scope_id().with("drag_drop_hint"))
