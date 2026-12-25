@@ -59,6 +59,8 @@ pub struct StatisticalPlayerApp {
     scan_handle: Option<std::thread::JoinHandle<()>>,
     restore_rx: Option<Receiver<RestoredQueue>>,
     restore_handle: Option<std::thread::JoinHandle<()>>,
+    pending_coverflow_album_id: Option<i64>,
+    last_reported_coverflow_album_id: Option<i64>,
     window_visible: Arc<AtomicBool>,
 }
 
@@ -99,6 +101,8 @@ impl StatisticalPlayerApp {
             scan_handle: None,
             restore_rx: None,
             restore_handle: None,
+            pending_coverflow_album_id: None,
+            last_reported_coverflow_album_id: None,
             window_visible: Arc::new(AtomicBool::new(true)),
         };
 
@@ -117,11 +121,12 @@ impl StatisticalPlayerApp {
             .name("session-restore".to_string())
             .spawn(move || {
                 let session = Session::load();
-                if session.queue.is_empty() {
-                    return;
-                }
                 let start = std::time::Instant::now();
-                let conn = open_default_db().ok();
+                let conn = if session.queue.is_empty() {
+                    None
+                } else {
+                    open_default_db().ok()
+                };
                 let restored = restore_session_tracks(conn.as_ref(), &session);
                 tracing::info!(
                     "Restored {} tracks ({} dropped) in {:?}",
@@ -133,6 +138,31 @@ impl StatisticalPlayerApp {
                 ctx_clone.request_repaint();
             })
             .ok();
+    }
+
+    fn apply_pending_coverflow_selection(&mut self) {
+        let Some(target_album_id) = self.pending_coverflow_album_id else {
+            return;
+        };
+        if let Some(idx) = self.albums.iter().position(|a| a.id == target_album_id) {
+            self.coverflow.select_index_immediate(idx);
+            self.pending_coverflow_album_id = None;
+            self.last_reported_coverflow_album_id = Some(target_album_id);
+        }
+    }
+
+    fn sync_ui_session(&mut self) {
+        let coverflow_album_id = self
+            .coverflow
+            .selected_album_id(&self.albums)
+            .or(self.pending_coverflow_album_id);
+        if coverflow_album_id != self.last_reported_coverflow_album_id {
+            self.last_reported_coverflow_album_id = coverflow_album_id;
+            let _ = self.player.send(PlayerCommand::UpdateUiSession {
+                coverflow_album_id,
+                queue_scroll_offset: self.queue_table.scroll_offset(),
+            });
+        }
     }
 
     fn start_folder_picker(&mut self, mode: FolderPickMode, ctx: &egui::Context) {
@@ -290,17 +320,20 @@ impl StatisticalPlayerApp {
 
         // 1b. Poll background library sync events
         let mut scan_finished = false;
+        let mut albums_updated = false;
         if let Some(ref rx) = self.scan_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     LibraryScanEvent::InitialAlbums(albums) => {
                         self.albums = albums;
+                        albums_updated = true;
                     }
                     LibraryScanEvent::Progress(p) => {
                         self.scan_progress = Some(p);
                     }
                     LibraryScanEvent::Done(albums) => {
                         self.albums = albums;
+                        albums_updated = true;
                         self.is_scanning_library = false;
                         self.scan_progress = None;
                         scan_finished = true;
@@ -313,6 +346,9 @@ impl StatisticalPlayerApp {
                     }
                 }
             }
+        }
+        if albums_updated {
+            self.apply_pending_coverflow_selection();
         }
         if scan_finished {
             self.scan_rx = None;
@@ -352,16 +388,23 @@ impl StatisticalPlayerApp {
             if let Some(h) = self.restore_handle.take() {
                 let _ = h.join();
             }
+            if self.pending_coverflow_album_id.is_none() && restored.coverflow_album_id.is_some() {
+                self.pending_coverflow_album_id = restored.coverflow_album_id;
+                self.apply_pending_coverflow_selection();
+            }
             // Do not overwrite a queue the user already started loading/playing.
             let user_has_queue = self.loader_rx.is_some()
                 || !self.ui_tracks.is_empty()
                 || self.display_core_queue
                 || !self.snapshot.queue.is_empty();
             if !user_has_queue && !restored.tracks.is_empty() {
+                if restored.queue_scroll_offset > 0.0 {
+                    self.queue_table
+                        .set_pending_scroll_offset(restored.queue_scroll_offset);
+                }
                 let _ = self.player.send(PlayerCommand::RestoreQueue {
                     queue: restored.tracks,
                     current_index: restored.current_index,
-                    position: restored.position,
                 });
                 self.display_core_queue = true;
                 self.queue_generation += 1;
@@ -507,6 +550,7 @@ impl eframe::App for StatisticalPlayerApp {
                     self.display_core_queue = true;
                     self.queue_generation += 1;
                 }
+                self.sync_ui_session();
                 ui.add_space(8.0);
             }
 
@@ -597,6 +641,14 @@ impl eframe::App for StatisticalPlayerApp {
     }
 
     fn on_exit(&mut self) {
+        let coverflow_album_id = self
+            .coverflow
+            .selected_album_id(&self.albums)
+            .or(self.pending_coverflow_album_id);
+        let _ = self.player.send(PlayerCommand::UpdateUiSession {
+            coverflow_album_id,
+            queue_scroll_offset: self.queue_table.scroll_offset(),
+        });
         let _ = self.settings.save();
     }
 }

@@ -44,6 +44,18 @@ pub fn accumulate_scroll_step(accum: &mut f32, delta: f32, threshold: f32) -> is
     }
 }
 
+/// Selects the dominant wheel axis for coverflow scrolling.
+///
+/// Vertical scrolling keeps its existing sign; horizontal scrolling is kept
+/// un-negated so scrolling right moves forward (right) through albums.
+pub fn coverflow_wheel_axis(delta: Vec2) -> f32 {
+    if delta.y.abs() >= delta.x.abs() {
+        delta.y
+    } else {
+        delta.x
+    }
+}
+
 pub struct CoverflowState {
     target_index: usize,
     visual_pos: f32,
@@ -174,6 +186,17 @@ impl CoverflowState {
         None
     }
 
+    pub fn selected_album_id(&self, albums: &[AlbumRow]) -> Option<i64> {
+        albums.get(self.target_index).map(|a| a.id)
+    }
+
+    pub fn select_index_immediate(&mut self, index: usize) {
+        self.target_index = index;
+        self.visual_pos = index as f32;
+        self.velocity = 0.0;
+        self.last_anim_time = None;
+    }
+
     fn set_target(&mut self, new_target: usize, max_idx: usize) {
         let clamped = new_target.min(max_idx);
         if clamped != self.target_index {
@@ -286,11 +309,7 @@ pub fn show_coverflow(
             let mut wheel_steps: isize = 0;
             for ev in events {
                 if let Event::MouseWheel { unit, delta, .. } = ev {
-                    let axis_delta = if delta.y.abs() >= delta.x.abs() {
-                        delta.y
-                    } else {
-                        -delta.x
-                    };
+                    let axis_delta = coverflow_wheel_axis(delta);
                     if axis_delta == 0.0 {
                         continue;
                     }
@@ -487,5 +506,26 @@ mod tests {
         assert_eq!(accumulate_scroll_step(&mut accum, 30.0, 40.0), 0);
         assert_eq!(accumulate_scroll_step(&mut accum, -75.0, 40.0), -1);
         assert_eq!(accum, 0.0);
+    }
+
+    #[test]
+    fn horizontal_scroll_axis_is_not_inverted_and_vertical_is_unchanged() {
+        assert_eq!(coverflow_wheel_axis(Vec2::new(0.0, 10.0)), 10.0);
+        assert_eq!(coverflow_wheel_axis(Vec2::new(0.0, -10.0)), -10.0);
+        assert_eq!(coverflow_wheel_axis(Vec2::new(10.0, 0.0)), 10.0);
+        assert_eq!(coverflow_wheel_axis(Vec2::new(-10.0, 0.0)), -10.0);
+        // Dominant axis wins when both are non-zero.
+        assert_eq!(coverflow_wheel_axis(Vec2::new(3.0, -8.0)), -8.0);
+        assert_eq!(coverflow_wheel_axis(Vec2::new(-9.0, 2.0)), -9.0);
+    }
+
+    #[test]
+    fn select_index_immediate_jumps_without_animation() {
+        let mut state = CoverflowState::new(None);
+        state.select_index_immediate(5);
+        assert_eq!(state.target_index, 5);
+        assert_eq!(state.visual_pos, 5.0);
+        assert_eq!(state.velocity, 0.0);
+        assert!(state.last_anim_time.is_none());
     }
 }

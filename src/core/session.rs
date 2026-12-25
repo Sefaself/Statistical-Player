@@ -13,7 +13,7 @@ use tracing::warn;
 use crate::core::Settings;
 
 /// Persistent playback session saved in `session.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Session {
     /// Track file paths in play order.
     #[serde(default)]
@@ -21,9 +21,12 @@ pub struct Session {
     /// Index of the current track inside `queue`, if any.
     #[serde(default)]
     pub current_index: Option<usize>,
-    /// Playback position in source time (milliseconds).
+    /// Selected album ID in the coverflow strip, if any.
     #[serde(default)]
-    pub position_ms: u64,
+    pub coverflow_album_id: Option<i64>,
+    /// Vertical scroll offset of the queue table in logical points.
+    #[serde(default)]
+    pub queue_scroll_offset: f32,
 }
 
 impl Session {
@@ -157,7 +160,8 @@ mod tests {
         assert_eq!(decoded, session);
         assert!(decoded.queue.is_empty());
         assert_eq!(decoded.current_index, None);
-        assert_eq!(decoded.position_ms, 0);
+        assert_eq!(decoded.coverflow_album_id, None);
+        assert_eq!(decoded.queue_scroll_offset, 0.0);
     }
 
     #[test]
@@ -188,7 +192,8 @@ mod tests {
                 PathBuf::from(r"D:\Аудио\Песня '№1'.wav"),
             ],
             current_index: Some(1),
-            position_ms: 94_320,
+            coverflow_album_id: Some(42),
+            queue_scroll_offset: 312.5,
         };
 
         session.save_to(&path).expect("save session");
@@ -206,17 +211,33 @@ mod tests {
         let first = Session {
             queue: vec![PathBuf::from("/a.flac"), PathBuf::from("/b.flac")],
             current_index: Some(0),
-            position_ms: 1000,
+            coverflow_album_id: Some(1),
+            queue_scroll_offset: 48.0,
         };
         let second = Session {
             queue: vec![PathBuf::from("/c.flac")],
             current_index: Some(0),
-            position_ms: 42_000,
+            coverflow_album_id: Some(7),
+            queue_scroll_offset: 192.0,
         };
 
         first.save_to(&path).expect("save first");
         second.save_to(&path).expect("save second");
         let loaded = Session::load_from(&path);
         assert_eq!(loaded, second);
+    }
+
+    #[test]
+    fn old_session_with_position_ms_still_deserializes() {
+        let old = r#"
+queue = ["/a.flac"]
+current_index = 0
+position_ms = 94320
+"#;
+        let loaded = Session::from_toml_str(old).expect("deserialize old session");
+        assert_eq!(loaded.queue, vec![PathBuf::from("/a.flac")]);
+        assert_eq!(loaded.current_index, Some(0));
+        assert_eq!(loaded.coverflow_album_id, None);
+        assert_eq!(loaded.queue_scroll_offset, 0.0);
     }
 }

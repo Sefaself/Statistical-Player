@@ -219,11 +219,12 @@ fn row_to_track_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackItem> {
 }
 
 /// Result of resolving a saved [`Session`] into playable `TrackItem`s.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RestoredQueue {
     pub tracks: Vec<TrackItem>,
     pub current_index: Option<usize>,
-    pub position: Duration,
+    pub coverflow_album_id: Option<i64>,
+    pub queue_scroll_offset: f32,
     pub dropped: usize,
 }
 
@@ -237,7 +238,8 @@ pub fn restore_session_tracks(conn: Option<&Connection>, session: &Session) -> R
         return RestoredQueue {
             tracks: Vec::new(),
             current_index: None,
-            position: Duration::ZERO,
+            coverflow_album_id: session.coverflow_album_id,
+            queue_scroll_offset: 0.0,
             dropped: 0,
         };
     }
@@ -249,7 +251,6 @@ pub fn restore_session_tracks(conn: Option<&Connection>, session: &Session) -> R
     let saved_index = session.current_index;
     let mut tracks = Vec::with_capacity(session.queue.len());
     let mut new_current_index = None;
-    let mut kept_saved_track = false;
     let mut dropped = 0usize;
 
     for (i, path) in session.queue.iter().enumerate() {
@@ -269,7 +270,6 @@ pub fn restore_session_tracks(conn: Option<&Connection>, session: &Session) -> R
         let next_pos = tracks.len();
         if saved_index == Some(i) {
             new_current_index = Some(next_pos);
-            kept_saved_track = true;
         } else if new_current_index.is_none()
             && let Some(s) = saved_index
             && i > s
@@ -287,16 +287,11 @@ pub fn restore_session_tracks(conn: Option<&Connection>, session: &Session) -> R
         new_current_index = None;
     }
 
-    let position = if kept_saved_track {
-        Duration::from_millis(session.position_ms)
-    } else {
-        Duration::ZERO
-    };
-
     RestoredQueue {
         tracks,
         current_index: new_current_index,
-        position,
+        coverflow_album_id: session.coverflow_album_id,
+        queue_scroll_offset: session.queue_scroll_offset.max(0.0),
         dropped,
     }
 }
@@ -386,8 +381,11 @@ mod tests {
         fs::write(&unknown_path, b"not-a-real-wav").unwrap();
         fs::write(&trailing_known_path, b"not-a-real-wav").unwrap();
 
-        conn.execute("INSERT INTO roots (path) VALUES (?1)", [dir.path.to_str().unwrap()])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO roots (path) VALUES (?1)",
+            [dir.path.to_str().unwrap()],
+        )
+        .unwrap();
         let root_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO albums (root_id, path, title, artist, year, track_count, duration_ms, added_at)
@@ -438,7 +436,8 @@ mod tests {
                 known_path.clone(),
             ],
             current_index: Some(2),
-            position_ms: 42_500,
+            coverflow_album_id: Some(12),
+            queue_scroll_offset: 180.0,
         };
 
         let restored = restore_session_tracks(Some(&conn), &session);
@@ -448,19 +447,20 @@ mod tests {
         assert_eq!(restored.tracks[1].path, unknown_path);
         assert_eq!(restored.tracks[2].title, "DB Known Title");
         assert_eq!(restored.current_index, Some(1));
-        assert_eq!(restored.position, Duration::from_millis(42_500));
+        assert_eq!(restored.coverflow_album_id, Some(12));
+        assert_eq!(restored.queue_scroll_offset, 180.0);
 
-        // If the saved current track itself was deleted, select the next surviving track and reset position.
+        // If the saved current track itself was deleted, select the next surviving track.
         let session_deleted_current = Session {
             queue: vec![known_path.clone(), deleted_path, trailing_known_path],
             current_index: Some(1),
-            position_ms: 30_000,
+            coverflow_album_id: None,
+            queue_scroll_offset: 0.0,
         };
         let restored_deleted = restore_session_tracks(Some(&conn), &session_deleted_current);
         assert_eq!(restored_deleted.dropped, 1);
         assert_eq!(restored_deleted.tracks.len(), 2);
         assert_eq!(restored_deleted.current_index, Some(1));
-        assert_eq!(restored_deleted.position, Duration::ZERO);
     }
 
     #[test]
@@ -472,7 +472,8 @@ mod tests {
         let session = Session {
             queue: vec![track_path.clone()],
             current_index: Some(0),
-            position_ms: 5_000,
+            coverflow_album_id: Some(5),
+            queue_scroll_offset: 72.0,
         };
 
         let restored = restore_session_tracks(None, &session);
@@ -480,7 +481,8 @@ mod tests {
         assert_eq!(restored.tracks.len(), 1);
         assert_eq!(restored.tracks[0].path, track_path);
         assert_eq!(restored.current_index, Some(0));
-        assert_eq!(restored.position, Duration::from_millis(5_000));
+        assert_eq!(restored.coverflow_album_id, Some(5));
+        assert_eq!(restored.queue_scroll_offset, 72.0);
     }
 
     #[test]
@@ -488,8 +490,11 @@ mod tests {
         let dir = TestDir::new("restore_perf");
         let conn = open_db(&dir.path).unwrap();
 
-        conn.execute("INSERT INTO roots (path) VALUES (?1)", [dir.path.to_str().unwrap()])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO roots (path) VALUES (?1)",
+            [dir.path.to_str().unwrap()],
+        )
+        .unwrap();
         let root_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO albums (root_id, path, title, artist, year, track_count, duration_ms, added_at)

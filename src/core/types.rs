@@ -51,13 +51,18 @@ pub enum PlayerCommand {
     SetVolume(f32),
     SetSpeed(f32),
     ReplaceQueue(Vec<TrackItem>),
-    /// Restores a previously saved queue paused at `current_index` and `position`.
+    /// Restores a previously saved queue paused at `current_index` from the beginning of the track.
     RestoreQueue {
         queue: Vec<TrackItem>,
         current_index: Option<usize>,
-        position: Duration,
     },
-    /// Enables debounced atomic session saving to the given path on the core thread.
+    /// Updates UI-owned session fields (coverflow selection and queue scroll offset)
+    /// so the core thread writes them atomically with the queue.
+    UpdateUiSession {
+        coverflow_album_id: Option<i64>,
+        queue_scroll_offset: f32,
+    },
+    /// Enables atomic session saving to the given path on the core thread.
     EnableSessionSaving(PathBuf),
     RandomizeQueue,
     SetRepeat(RepeatMode),

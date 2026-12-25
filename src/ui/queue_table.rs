@@ -19,10 +19,21 @@ pub struct QueueTableState {
     last_queue_generation: Option<u64>,
     last_current_index: Option<usize>,
     last_scroll_offset: Option<f32>,
+    pending_scroll_offset: Option<f32>,
     last_manual_scroll: Option<Instant>,
 }
 
 impl QueueTableState {
+    /// Queues a vertical scroll offset to apply on the next render (e.g. after session restore).
+    pub fn set_pending_scroll_offset(&mut self, offset: f32) {
+        self.pending_scroll_offset = Some(offset.max(0.0));
+    }
+
+    /// Returns the last observed vertical scroll offset in logical points.
+    pub fn scroll_offset(&self) -> f32 {
+        self.last_scroll_offset.unwrap_or(0.0)
+    }
+
     fn queue_was_replaced(&mut self, queue_generation: u64) -> bool {
         let replaced = self.last_queue_generation != Some(queue_generation);
         self.last_queue_generation = Some(queue_generation);
@@ -86,7 +97,10 @@ pub fn show_queue_table(
         .column(Column::exact(60.0)); // Length
 
     if reset_scroll {
-        builder = builder.vertical_scroll_offset(0.0);
+        let offset = state.pending_scroll_offset.take().unwrap_or(0.0);
+        builder = builder.vertical_scroll_offset(offset);
+    } else if let Some(offset) = state.pending_scroll_offset.take() {
+        builder = builder.vertical_scroll_offset(offset);
     } else if let Some(index) = scroll_to_playing {
         builder = builder.scroll_to_row(index, None);
     }
@@ -222,5 +236,15 @@ mod tests {
             start + Duration::from_secs(5),
             guard
         ));
+    }
+
+    #[test]
+    fn pending_scroll_offset_is_clamped_and_consumed() {
+        let mut state = QueueTableState::default();
+        state.set_pending_scroll_offset(-12.0);
+        assert_eq!(state.pending_scroll_offset, Some(0.0));
+        state.set_pending_scroll_offset(320.5);
+        assert_eq!(state.pending_scroll_offset.take(), Some(320.5));
+        assert_eq!(state.pending_scroll_offset, None);
     }
 }
