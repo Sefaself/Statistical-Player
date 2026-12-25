@@ -173,6 +173,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_fps_choice_maps_to_supported_options() {
+        assert_eq!(TARGET_FPS_OPTIONS, [30, 60, 120]);
+        for option in TARGET_FPS_OPTIONS {
+            assert_eq!(target_fps_choice(option), option);
+        }
+        assert_eq!(target_fps_choice(0), 30);
+        assert_eq!(target_fps_choice(15), 30);
+        assert_eq!(target_fps_choice(45), 30);
+        assert_eq!(target_fps_choice(46), 60);
+        assert_eq!(target_fps_choice(90), 60);
+        assert_eq!(target_fps_choice(91), 120);
+        assert_eq!(target_fps_choice(240), 120);
+        for fps in 0..=240 {
+            assert!(TARGET_FPS_OPTIONS.contains(&target_fps_choice(fps)));
+        }
+    }
+
+    #[test]
     fn default_settings_serialize_and_deserialize() {
         let settings = Settings::default();
         let toml_str = toml::to_string(&settings).expect("serialization failed");
