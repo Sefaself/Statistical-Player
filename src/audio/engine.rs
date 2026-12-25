@@ -682,3 +682,171 @@ impl AudioSink for NullSinkWrapper {
         self.0.pause()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    struct TempWav {
+        path: PathBuf,
+    }
+
+    impl TempWav {
+        fn new(label: &str, sample_rate: u32, duration_ms: u32) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "statistical_player_preroll_{}_{}_{}.wav",
+                label,
+                std::process::id(),
+                id
+            ));
+
+            let channels: u16 = 2;
+            let bits_per_sample: u16 = 16;
+            let num_frames = (sample_rate as u64 * duration_ms as u64) / 1000;
+            let data_bytes = (num_frames * channels as u64 * (bits_per_sample / 8) as u64) as u32;
+            let byte_rate = sample_rate * channels as u32 * (bits_per_sample / 8) as u32;
+            let block_align = channels * (bits_per_sample / 8);
+
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            buf.extend_from_slice(b"WAVE");
+            buf.extend_from_slice(b"fmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            buf.extend_from_slice(&channels.to_le_bytes());
+            buf.extend_from_slice(&sample_rate.to_le_bytes());
+            buf.extend_from_slice(&byte_rate.to_le_bytes());
+            buf.extend_from_slice(&block_align.to_le_bytes());
+            buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+
+            for i in 0..num_frames {
+                let t = i as f32 / sample_rate as f32;
+                let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 16000.0) as i16;
+                buf.extend_from_slice(&sample.to_le_bytes());
+                buf.extend_from_slice(&sample.to_le_bytes());
+            }
+
+            std::fs::write(&path, buf).expect("write temp wav");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempWav {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn preroll_waits_for_threshold_keeps_position_and_underruns_zero() {
+        let wav = TempWav::new("threshold", 48_000, 3_000);
+        let (mut engine, null_sink) = AudioEngine::new_null(48_000);
+
+        // Start pre-roll with empty buffer (below 80% threshold).
+        engine.begin_preroll();
+        assert!(engine.is_prerolling());
+        assert!(!engine.shared().output_enabled.load(Ordering::Relaxed));
+
+        let mut out = vec![0.0_f32; 1024];
+        null_sink.step_into(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "callback must output silence during pre-roll"
+        );
+        assert_eq!(engine.shared().frames_consumed.load(Ordering::Relaxed), 0);
+        assert_eq!(engine.position(), Duration::ZERO);
+        assert_eq!(engine.underruns(), 0);
+        assert!(engine.check_preroll());
+
+        // Loading a 3s track fills >= 80% of the 1.5s ring buffer and exits pre-roll.
+        engine.load_file(&wav.path).expect("load wav");
+        engine.play().expect("play");
+        assert!(!engine.is_prerolling());
+        assert!(engine.shared().output_enabled.load(Ordering::Relaxed));
+        assert_eq!(engine.underruns(), 0);
+
+        // First rendered block fades in from 0.0 with audible samples.
+        null_sink.step_into(&mut out);
+        assert!(
+            out.iter().any(|&s| s.abs() > 0.0),
+            "audio should start after pre-roll"
+        );
+        assert_eq!(engine.underruns(), 0);
+    }
+
+    #[test]
+    fn preroll_timeout_starts_output_anyway() {
+        let (mut engine, null_sink) = AudioEngine::new_null(48_000);
+        engine.begin_preroll();
+        let started = engine.preroll_started_at.expect("preroll started");
+
+        // Just before timeout: still pre-rolling and silent.
+        assert!(engine.check_preroll_at(started + PREROLL_TIMEOUT - Duration::from_millis(50)));
+        assert!(!engine.shared().output_enabled.load(Ordering::Relaxed));
+        let mut out = vec![0.0_f32; 512];
+        null_sink.step_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(engine.underruns(), 0);
+
+        // At timeout: exits pre-roll and enables output.
+        assert!(!engine.check_preroll_at(started + PREROLL_TIMEOUT));
+        assert!(!engine.is_prerolling());
+        assert!(engine.shared().output_enabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn preroll_short_track_starts_at_eof_below_threshold() {
+        // 300 ms is ~20% of the 1.5 s ring buffer (well below the 80% threshold).
+        let wav = TempWav::new("short", 48_000, 300);
+        let (mut engine, null_sink) = AudioEngine::new_null(48_000);
+
+        engine.load_file(&wav.path).expect("load short wav");
+        engine.play().expect("play");
+
+        assert!(engine.buffer_fill_percent() < PREROLL_FILL_PERCENT);
+        assert!(engine.track_end_frame().is_some());
+        assert!(!engine.is_prerolling());
+        assert!(engine.shared().output_enabled.load(Ordering::Relaxed));
+
+        let mut out = vec![0.0_f32; 2048];
+        null_sink.step_into(&mut out);
+        assert!(out.iter().any(|&s| s.abs() > 0.0));
+        assert_eq!(engine.underruns(), 0);
+    }
+
+    #[test]
+    fn seek_reenters_preroll_and_keeps_underruns_zero() {
+        let wav = TempWav::new("seek", 48_000, 3_000);
+        let (mut engine, null_sink) = AudioEngine::new_null(48_000);
+
+        engine.load_file(&wav.path).expect("load wav");
+        engine.play().expect("play");
+
+        let mut out = vec![0.0_f32; 1024];
+        null_sink.step_into(&mut out);
+        assert!(engine.shared().frames_consumed.load(Ordering::Relaxed) > 0);
+
+        // flush() re-enters pre-roll immediately while discard/refill is pending.
+        engine.flush();
+        assert!(engine.is_prerolling());
+        assert!(!engine.shared().output_enabled.load(Ordering::Relaxed));
+        assert_eq!(engine.underruns(), 0);
+
+        // Complete the seek: buffer refills to >= 80%, exits pre-roll cleanly.
+        engine.seek(Duration::from_secs(1)).expect("seek");
+        assert!(!engine.is_prerolling());
+        assert!(engine.shared().output_enabled.load(Ordering::Relaxed));
+        assert_eq!(engine.underruns(), 0);
+
+        null_sink.step_into(&mut out);
+        assert!(out.iter().any(|&s| s.abs() > 0.0));
+        assert_eq!(engine.underruns(), 0);
+    }
+}
