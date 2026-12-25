@@ -2,8 +2,11 @@
 //! truncated now-playing metadata, waveform seekbar, volume/mute control,
 //! and time readout.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use crossbeam_channel::{Receiver, unbounded};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Mesh,
     Painter, Rect, RichText, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
@@ -11,9 +14,9 @@ use egui::{
 };
 
 use crate::core::{
-    PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, TrackItem,
+    PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, Settings, TrackItem,
 };
-use crate::library::db::default_db_path;
+use crate::library::db::{default_db_path, open_default_db};
 use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
 use crate::ui::fonts::{GEIST_BOLD_FAMILY, GEIST_LIGHT_FAMILY};
 use crate::ui::frame_clock::FrameTime;
@@ -23,7 +26,7 @@ use crate::ui::theme::ThemeTokens;
 use crate::ui::vu::VuBallistics;
 use crate::ui::waveform_bar::WaveformBarState;
 
-/// UI-local transient state for the control bar (waveform work, mute memory).
+/// UI-local transient state for the control bar (waveform work, mute memory, art tint cache).
 pub struct ControlBarState {
     pub waveform_worker: Option<WaveformWorker>,
     pub waveform_generation: u64,
@@ -33,6 +36,10 @@ pub struct ControlBarState {
     pub pre_mute_volume: f32,
     pub vu_l: VuBallistics,
     pub vu_r: VuBallistics,
+    tint_cache: HashMap<PathBuf, Color32>,
+    tint_track_path: Option<PathBuf>,
+    tint_color: Color32,
+    tint_rx: Option<Receiver<(PathBuf, Color32)>>,
 }
 
 impl Default for ControlBarState {
@@ -46,6 +53,10 @@ impl Default for ControlBarState {
             pre_mute_volume: 1.0,
             vu_l: VuBallistics::default(),
             vu_r: VuBallistics::default(),
+            tint_cache: HashMap::new(),
+            tint_track_path: None,
+            tint_color: GRADIENT_NEUTRAL_START,
+            tint_rx: None,
         }
     }
 }
@@ -228,9 +239,77 @@ fn clamp_for_white_text(c: Color32) -> Color32 {
     )
 }
 
+fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
+    let Some(cache_dir) = Settings::cache_dir() else {
+        return GRADIENT_NEUTRAL_START;
+    };
+    let Ok(conn) = open_default_db() else {
+        return GRADIENT_NEUTRAL_START;
+    };
+    let path_str = track_path.to_string_lossy().into_owned();
+    let cover_key: Option<String> = conn
+        .query_row(
+            "SELECT a.cover_key FROM tracks t
+             JOIN albums a ON a.id = t.album_id
+             WHERE t.path = ?1",
+            [&path_str],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let Some(key) = cover_key else {
+        return GRADIENT_NEUTRAL_START;
+    };
+    let thumb_path = cache_dir.join("art").join(format!("{key}.jpg"));
+    let Ok(img) = image::open(&thumb_path) else {
+        return GRADIENT_NEUTRAL_START;
+    };
+    let rgba = img.to_rgba8();
+    let pixels: Vec<Color32> = rgba
+        .pixels()
+        .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    extract_dominant_color(&pixels)
+}
+
+/// Starts an off-thread tint lookup when the playing track changes and drains results.
+fn sync_tint(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &egui::Context) {
+    let current_path = snapshot.current_track().map(|t| t.path.clone());
+    if state.tint_track_path != current_path {
+        state.tint_track_path = current_path.clone();
+        if let Some(path) = current_path {
+            if let Some(&cached) = state.tint_cache.get(&path) {
+                state.tint_color = cached;
+            } else {
+                state.tint_color = GRADIENT_NEUTRAL_START;
+                let (tx, rx) = unbounded();
+                state.tint_rx = Some(rx);
+                let repaint_ctx = ctx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("control-bar-tint".to_string())
+                    .spawn(move || {
+                        let color = load_track_tint_color(&path);
+                        let _ = tx.send((path, color));
+                        repaint_ctx.request_repaint();
+                    });
+            }
+        } else {
+            state.tint_color = GRADIENT_NEUTRAL_START;
+        }
+    }
+
+    if let Some(rx) = state.tint_rx.as_ref() {
+        while let Ok((path, color)) = rx.try_recv() {
+            state.tint_cache.insert(path.clone(), color);
+            if state.tint_track_path.as_deref() == Some(path.as_path()) {
+                state.tint_color = color;
+            }
+        }
+    }
+}
+
 /// Picks the dominant color from cover pixels, preferring the most saturated
 /// common color instead of the raw average. Falls back to `#333333`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
     // 4-bit-per-channel histogram: 4096 coarse buckets (count, sum_r, sum_g, sum_b).
     let mut buckets: std::collections::HashMap<u16, (u32, u64, u64, u64)> =
@@ -278,6 +357,7 @@ fn draw_control_bar_background(
     rect: Rect,
     tint: Color32,
     border: Color32,
+    mask_bg: Color32,
     radius: u8,
 ) {
     let mid_color = mix_color(tint, GRADIENT_BASE_DARK, GRADIENT_MID_STOP);
@@ -299,6 +379,53 @@ fn draw_control_bar_background(
     mesh.add_triangle(idx + 1, idx + 5, idx + 2);
 
     painter.add(mesh);
+    // Cover the four sharp mesh corners with background-colored corner masks
+    // so the gradient stays cleanly inside the rounded border.
+    let r = radius as f32;
+    let segments = 8usize;
+    let corners = [
+        (
+            pos2(rect.left(), rect.top()),
+            pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            std::f32::consts::FRAC_PI_2 * 3.0,
+        ),
+        (
+            pos2(rect.right(), rect.top()),
+            pos2(rect.right() - r, rect.top() + r),
+            std::f32::consts::FRAC_PI_2 * 3.0,
+            std::f32::consts::TAU,
+        ),
+        (
+            pos2(rect.right(), rect.bottom()),
+            pos2(rect.right() - r, rect.bottom() - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            pos2(rect.left(), rect.bottom()),
+            pos2(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+    ];
+    for (corner, center, a0, a1) in corners {
+        let mut mask = Mesh::default();
+        mask.colored_vertex(corner, mask_bg);
+        for i in 0..=segments {
+            let t = i as f32 / segments as f32;
+            let angle = a0 + (a1 - a0) * t;
+            mask.colored_vertex(
+                pos2(center.x + angle.cos() * r, center.y + angle.sin() * r),
+                mask_bg,
+            );
+        }
+        for i in 0..segments {
+            mask.add_triangle(0, (i + 1) as u32, (i + 2) as u32);
+        }
+        painter.add(mask);
+    }
+
     painter.rect_stroke(
         rect,
         CornerRadius::same(radius),
@@ -435,6 +562,7 @@ pub fn show_control_bar(
     tokens: ThemeTokens,
 ) -> bool {
     sync_waveform(state, snapshot, ui.ctx());
+    sync_tint(state, snapshot, ui.ctx());
 
     // All playback motion runs from the shared UI frame clock.
     let is_playing = snapshot.state == PlaybackState::Playing;
@@ -460,12 +588,13 @@ pub fn show_control_bar(
     let bar_rect = ui
         .allocate_space(Vec2::new(ui.available_width(), row_height))
         .1;
-    let bar_tint = GRADIENT_NEUTRAL_START;
+    let bar_tint = state.tint_color;
     draw_control_bar_background(
         ui.painter(),
         bar_rect,
         bar_tint,
         tokens.border,
+        tokens.window_background,
         ThemeTokens::OUTER_RADIUS,
     );
     let avail_rect = bar_rect.shrink2(Vec2::new(12.0, 8.0));
