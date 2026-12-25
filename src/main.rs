@@ -172,7 +172,7 @@ fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_width, settings.window_height])
-            .with_min_inner_size([900.0, 600.0])
+            .with_min_inner_size([960.0, 600.0])
             .with_title("Statistical Player"),
         ..Default::default()
     };
