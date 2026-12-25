@@ -5,8 +5,9 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Painter, Rect, RichText,
-    Slider, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, epaint::RectShape, pos2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Painter,
+    Rect, RichText, Slider, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, epaint::RectShape,
+    pos2,
 };
 
 use crate::core::{
@@ -14,6 +15,7 @@ use crate::core::{
 };
 use crate::library::db::default_db_path;
 use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
+use crate::ui::fonts::{GEIST_BOLD_FAMILY, GEIST_LIGHT_FAMILY};
 use crate::ui::frame_clock::FrameTime;
 use crate::ui::icons;
 use crate::ui::playback_clock::PlaybackClock;
@@ -388,7 +390,8 @@ pub fn show_control_bar(
             left_ui.add(
                 egui::Label::new(
                     RichText::new(&track.title)
-                        .strong()
+                        .family(FontFamily::Name(GEIST_BOLD_FAMILY.into()))
+                        .size(16.0)
                         .color(tokens.primary_text),
                 )
                 .truncate(),
@@ -396,6 +399,7 @@ pub fn show_control_bar(
             left_ui.add(
                 egui::Label::new(
                     RichText::new(&track.artist)
+                        .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
                         .size(12.0)
                         .color(tokens.secondary_text),
                 )
@@ -406,6 +410,7 @@ pub fn show_control_bar(
                 left_ui.add(
                     egui::Label::new(
                         RichText::new(fmt_line)
+                            .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
                             .size(11.0)
                             .color(tokens.secondary_text),
                     )

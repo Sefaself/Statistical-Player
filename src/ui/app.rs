@@ -643,9 +643,11 @@ impl eframe::App for StatisticalPlayerApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading(
-                    RichText::new("Statistical Player")
+                    RichText::new("statistical player")
+                        .family(egui::FontFamily::Name(
+                            crate::ui::fonts::GEIST_BOLD_FAMILY.into(),
+                        ))
                         .size(16.0)
-                        .strong()
                         .color(tokens.primary_text),
                 );
 

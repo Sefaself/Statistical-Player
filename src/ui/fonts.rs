@@ -1,34 +1,40 @@
 //! Font registration and typography configuration.
 //!
-//! Embeds Poppins (Regular, Medium, SemiBold) and Phosphor Regular icons directly into the executable.
+//! Embeds Geist (Bold, Light, Thin Italic) and Phosphor Regular icons directly into the executable.
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
 
 /// Custom egui font family name for Phosphor icon glyphs.
 pub const PHOSPHOR_FONT_FAMILY: &str = "phosphor";
+/// Custom egui font family name for Geist Bold (logo, track title).
+pub const GEIST_BOLD_FAMILY: &str = "geist-bold";
+/// Custom egui font family name for Geist Light (regular text, artist subtext).
+pub const GEIST_LIGHT_FAMILY: &str = "geist-light";
+/// Custom egui font family name for Geist Thin Italic (search placeholder only).
+pub const GEIST_THIN_ITALIC_FAMILY: &str = "geist-thin-italic";
 
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     fonts.font_data.insert(
-        "Poppins-Regular".to_owned(),
+        "Geist-Bold".to_owned(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../assets/fonts/Poppins-Regular.ttf"
+            "../../assets/fonts/Geist-Bold.ttf"
         ))),
     );
 
     fonts.font_data.insert(
-        "Poppins-Medium".to_owned(),
+        "Geist-Light".to_owned(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../assets/fonts/Poppins-Medium.ttf"
+            "../../assets/fonts/Geist-Light.ttf"
         ))),
     );
 
     fonts.font_data.insert(
-        "Poppins-SemiBold".to_owned(),
+        "Geist-ThinItalic".to_owned(),
         Arc::new(FontData::from_static(include_bytes!(
-            "../../assets/fonts/Poppins-SemiBold.ttf"
+            "../../assets/fonts/Geist-ThinItalic.ttf"
         ))),
     );
 
@@ -39,10 +45,24 @@ pub fn configure_fonts(ctx: &egui::Context) {
         ))),
     );
 
-    // Prioritize Poppins for proportional text
+    // Prioritize Geist Light for default proportional text
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        prop.insert(0, "Poppins-Regular".to_owned());
+        prop.insert(0, "Geist-Light".to_owned());
     }
+
+    // Register each Geist weight as its own font family
+    fonts.families.insert(
+        FontFamily::Name(GEIST_BOLD_FAMILY.into()),
+        vec!["Geist-Bold".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Name(GEIST_LIGHT_FAMILY.into()),
+        vec!["Geist-Light".to_owned()],
+    );
+    fonts.families.insert(
+        FontFamily::Name(GEIST_THIN_ITALIC_FAMILY.into()),
+        vec!["Geist-ThinItalic".to_owned()],
+    );
 
     // Register Phosphor as its own font family
     fonts.families.insert(

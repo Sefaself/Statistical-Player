@@ -31,7 +31,7 @@ This file records key technical choices, library additions, and justifications a
 
 ## Architecture Decisions
 
-- **2026-12-24: Geist replaces Poppins.** Geist is the bundled proportional typeface, and its SIL Open Font License file ships in `assets/fonts/`.
+- **2026-12-24: Geist replaces Poppins.** Geist is the bundled proportional typeface, and its SIL Open Font License file ships in `assets/fonts/`. Static TTF weights (`Geist-Bold.ttf`, `Geist-Light.ttf`, `Geist-ThinItalic.ttf`) are each registered as their own egui font family (`geist-bold`, `geist-light`, `geist-thin-italic`), with `Geist-Light` as the default `Proportional` family. `ExtraLight 200 Italic` is not in the bundled font set, so the search placeholder uses `Geist-ThinItalic` at a bumped font size (15 px).
 - **2026-10-23 (Phase 0): Thread boundary separation.** Audio callback, decoder, player core, and UI threads are strictly separated. The UI thread never touches audio devices, decoders, or blocking file I/O.
 - **2026-10-23 (Phase 0): Fixed layout with Poppins typography.** Embedded SIL OFL Poppins font with egui custom font definitions. Light and Dark themes defined via explicit color tokens matching Section 10 of the roadmap.
 - **2026-10-23 (Phase 0): Settings persistence.** Stored in OS config directory (`directories::ProjectDirs`) as `settings.toml` using `serde` and `toml`.
