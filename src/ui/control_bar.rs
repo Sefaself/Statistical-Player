@@ -5,9 +5,9 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Painter,
-    Rect, RichText, Slider, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, epaint::RectShape,
-    pos2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Mesh,
+    Painter, Rect, RichText, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    UiBuilder, Vec2, epaint::RectShape, pos2,
 };
 
 use crate::core::{
@@ -175,6 +175,138 @@ const VU_GRADIENT_START_MIX: f32 = 0.45;
 /// Number of color samples in the fixed VU gradient texture.
 const VU_GRADIENT_TEXELS: usize = 256;
 
+const GRADIENT_BASE_DARK: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+const GRADIENT_NEUTRAL_START: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+const GRADIENT_MID_STOP: f32 = 0.45;
+const MIN_WHITE_CONTRAST: f32 = 4.5;
+
+fn srgb_channel_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance for an sRGB color.
+fn relative_luminance(c: Color32) -> f32 {
+    0.2126 * srgb_channel_to_linear(c.r())
+        + 0.7152 * srgb_channel_to_linear(c.g())
+        + 0.0722 * srgb_channel_to_linear(c.b())
+}
+
+/// Contrast ratio between white text (`L = 1.0`) and `c`.
+fn contrast_ratio_with_white(c: Color32) -> f32 {
+    (1.0 + 0.05) / (relative_luminance(c) + 0.05)
+}
+
+/// Darkens `c` proportionally until white text on it meets >= 4.5:1 contrast.
+fn clamp_for_white_text(c: Color32) -> Color32 {
+    if contrast_ratio_with_white(c) >= MIN_WHITE_CONTRAST {
+        return c;
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = Color32::from_rgb(
+            (c.r() as f32 * mid).round() as u8,
+            (c.g() as f32 * mid).round() as u8,
+            (c.b() as f32 * mid).round() as u8,
+        );
+        if contrast_ratio_with_white(candidate) >= MIN_WHITE_CONTRAST {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Color32::from_rgb(
+        (c.r() as f32 * lo).round() as u8,
+        (c.g() as f32 * lo).round() as u8,
+        (c.b() as f32 * lo).round() as u8,
+    )
+}
+
+/// Picks the dominant color from cover pixels, preferring the most saturated
+/// common color instead of the raw average. Falls back to `#333333`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
+    // 4-bit-per-channel histogram: 4096 coarse buckets (count, sum_r, sum_g, sum_b).
+    let mut buckets: std::collections::HashMap<u16, (u32, u64, u64, u64)> =
+        std::collections::HashMap::new();
+    for &p in pixels {
+        if p.a() < 128 {
+            continue;
+        }
+        let key = (((p.r() >> 4) as u16) << 8) | (((p.g() >> 4) as u16) << 4) | (p.b() >> 4) as u16;
+        let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
+        entry.0 += 1;
+        entry.1 += p.r() as u64;
+        entry.2 += p.g() as u64;
+        entry.3 += p.b() as u64;
+    }
+
+    let mut best_score = -1.0_f32;
+    let mut best_color = GRADIENT_NEUTRAL_START;
+    for &(count, sr, sg, sb) in buckets.values() {
+        let r = (sr / count as u64) as u8;
+        let g = (sg / count as u64) as u8;
+        let b = (sb / count as u64) as u8;
+        let max_c = r.max(g).max(b) as f32;
+        let min_c = r.min(g).min(b) as f32;
+        let saturation = if max_c > 0.0 {
+            (max_c - min_c) / max_c
+        } else {
+            0.0
+        };
+        // Weight frequency by saturation so vivid common colors beat muddy grays.
+        let score = count as f32 * (0.25 + saturation * 2.0);
+        if score > best_score {
+            best_score = score;
+            best_color = Color32::from_rgb(r, g, b);
+        }
+    }
+
+    clamp_for_white_text(best_color)
+}
+
+/// Draws a rounded horizontal 3-stop gradient (left -> mid at 45% -> right)
+/// using a vertex-colored mesh and a 1 px border.
+fn draw_control_bar_background(
+    painter: &Painter,
+    rect: Rect,
+    tint: Color32,
+    border: Color32,
+    radius: u8,
+) {
+    let mid_color = mix_color(tint, GRADIENT_BASE_DARK, GRADIENT_MID_STOP);
+    let mid_x = rect.left() + rect.width() * GRADIENT_MID_STOP;
+
+    let mut mesh = Mesh::default();
+    let idx = mesh.vertices.len() as u32;
+    // Left -> mid segment
+    mesh.colored_vertex(pos2(rect.left(), rect.top()), tint);
+    mesh.colored_vertex(pos2(mid_x, rect.top()), mid_color);
+    mesh.colored_vertex(pos2(mid_x, rect.bottom()), mid_color);
+    mesh.colored_vertex(pos2(rect.left(), rect.bottom()), tint);
+    mesh.add_triangle(idx, idx + 1, idx + 2);
+    mesh.add_triangle(idx, idx + 2, idx + 3);
+    // Mid -> right segment
+    mesh.colored_vertex(pos2(rect.right(), rect.top()), GRADIENT_BASE_DARK);
+    mesh.colored_vertex(pos2(rect.right(), rect.bottom()), GRADIENT_BASE_DARK);
+    mesh.add_triangle(idx + 1, idx + 4, idx + 5);
+    mesh.add_triangle(idx + 1, idx + 5, idx + 2);
+
+    painter.add(mesh);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+}
+
 fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -323,11 +455,20 @@ pub fn show_control_bar(
     }
     let current_pos_secs = state.waveform.current_position_secs(playback_secs);
 
-    // Row 1: 3-cell fixed layout (Left: Now playing, Center: Transport buttons, Right: Volume + Time)
-    let row_height = 54.0_f32;
-    let avail_rect = ui
+    // Row 1: 3-cell fixed layout inside its own rounded, art-tinted gradient block
+    let row_height = 76.0_f32;
+    let bar_rect = ui
         .allocate_space(Vec2::new(ui.available_width(), row_height))
         .1;
+    let bar_tint = GRADIENT_NEUTRAL_START;
+    draw_control_bar_background(
+        ui.painter(),
+        bar_rect,
+        bar_tint,
+        tokens.border,
+        ThemeTokens::OUTER_RADIUS,
+    );
+    let avail_rect = bar_rect.shrink2(Vec2::new(12.0, 8.0));
 
     let gap = 8.0_f32;
     let control_size = Vec2::new(35.0, 35.0);
@@ -636,7 +777,7 @@ pub fn show_control_bar(
     );
 
     // Row 2: Full-width waveform seekbar block under the buttons
-    ui.add_space(2.0);
+    ui.add_space(ThemeTokens::GUTTER);
     state
         .waveform
         .show(ui, player, snapshot, playback_secs, tokens);
@@ -697,5 +838,32 @@ mod tests {
         let mut missing = TrackItem::simple(4, PathBuf::from("d.ogg"));
         missing.codec = "Vorbis".to_string();
         assert_eq!(format_track_line(&missing), "Vorbis");
+    }
+
+    #[test]
+    fn clamp_for_white_text_enforces_wcag_aa_contrast() {
+        let bright_yellow = Color32::from_rgb(0xf5, 0xd0, 0x00);
+        assert!(super::contrast_ratio_with_white(bright_yellow) < 4.5);
+        let clamped = super::clamp_for_white_text(bright_yellow);
+        assert!(super::contrast_ratio_with_white(clamped) >= 4.5);
+
+        let dark_gray = Color32::from_rgb(0x33, 0x33, 0x33);
+        assert_eq!(super::clamp_for_white_text(dark_gray), dark_gray);
+    }
+
+    #[test]
+    fn extract_dominant_color_prefers_saturated_common_color() {
+        let gray = Color32::from_rgb(0x80, 0x80, 0x80);
+        let blue = Color32::from_rgb(0x20, 0x80, 0xff);
+        let mut pixels = vec![gray; 20];
+        pixels.extend(std::iter::repeat_n(blue, 15));
+        let dominant = super::extract_dominant_color(&pixels);
+        assert!(super::contrast_ratio_with_white(dominant) >= 4.5);
+        assert!(dominant.b() > dominant.r());
+
+        assert_eq!(
+            super::extract_dominant_color(&[]),
+            super::GRADIENT_NEUTRAL_START
+        );
     }
 }
