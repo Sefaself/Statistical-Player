@@ -716,6 +716,7 @@ impl eframe::App for StatisticalPlayerApp {
         // Bottom control bar + waveform seekbar (each is its own rounded block)
         Panel::bottom("bottom_bar")
             .min_size(156.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(tokens.window_background)
