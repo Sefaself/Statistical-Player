@@ -6,10 +6,12 @@
 //! - Communicates with the audio thread via `AudioCommand`, `AudioEvent`, and atomic `AudioStatus`.
 //! - Publishes immutable `PlayerSnapshot` with a monotonic version number.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::audio::{AudioCommand, AudioEvent, AudioThread};
+use crate::core::session::Session;
 use crate::core::types::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, TrackItem};
 
 /// Minimum spacing between UI wakes that are caused only by a position update.
@@ -17,6 +19,9 @@ use crate::core::types::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMod
 /// The core still publishes a snapshot every 50 ms while playing, but the UI is
 /// redrawn at most four times a second unless the displayed whole second changed.
 const POSITION_WAKE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Minimum spacing between automatic session saves while playing.
+const POSITION_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Handle for communicating with the player core thread.
 pub struct PlayerHandle {
@@ -107,6 +112,14 @@ struct CoreState {
     last_published: Option<PlayerSnapshot>,
     /// When the UI was last woken. Used to rate-limit position-only wakes.
     last_ui_wake: Option<Instant>,
+    /// Destination path for debounced atomic `session.toml` persistence.
+    session_path: Option<PathBuf>,
+    /// When the session was last written to disk.
+    last_session_save: Option<Instant>,
+    /// Position to report while a restored track is paused before audio reports a position.
+    restored_position: Option<Duration>,
+    /// Whether the current session state has unsaved changes since startup/last save.
+    session_dirty: bool,
 }
 
 impl CoreState {
@@ -137,6 +150,49 @@ impl CoreState {
             version: 0,
             last_published: None,
             last_ui_wake: None,
+            session_path: None,
+            last_session_save: None,
+            restored_position: None,
+            session_dirty: false,
+        }
+    }
+
+    fn current_session(&self) -> Session {
+        let position = if self.state == PlaybackState::Stopped {
+            Duration::ZERO
+        } else if let Some(restored) = self.restored_position {
+            restored
+        } else {
+            self.audio.status().position()
+        };
+        Session {
+            queue: self.queue.iter().map(|t| t.path.clone()).collect(),
+            current_index: self.current_index,
+            position_ms: position.as_millis() as u64,
+        }
+    }
+
+    fn save_session_now(&mut self) {
+        let Some(ref path) = self.session_path else {
+            return;
+        };
+        let session = self.current_session();
+        if let Err(err) = session.save_to(path) {
+            tracing::warn!("Failed to save session to {}: {err}", path.display());
+            return;
+        }
+        self.last_session_save = Some(Instant::now());
+        self.session_dirty = false;
+    }
+
+    fn maybe_save_playing_position(&mut self) {
+        if self.state == PlaybackState::Playing
+            && self.session_path.is_some()
+            && self
+                .last_session_save
+                .is_none_or(|last| last.elapsed() >= POSITION_SAVE_INTERVAL)
+        {
+            self.save_session_now();
         }
     }
 
@@ -150,6 +206,7 @@ impl CoreState {
         self.is_auto_advancing = is_auto_advance;
         self.state = PlaybackState::Loading;
         self.error_message = None;
+        self.restored_position = None;
 
         let track = &self.queue[index];
         self.format_line = format!("{} • {}", track.artist, track.title);
@@ -161,14 +218,18 @@ impl CoreState {
             start: Duration::ZERO,
             autoplay,
         });
+        self.session_dirty = true;
+        self.save_session_now();
     }
 
     fn handle_command(&mut self, cmd: PlayerCommand) -> bool {
         match cmd {
             PlayerCommand::Play | PlayerCommand::Resume => match self.state {
                 PlaybackState::Paused => {
+                    self.restored_position = None;
                     let _ = self.audio.send(AudioCommand::Play);
                     self.state = PlaybackState::Playing;
+                    self.session_dirty = true;
                 }
                 PlaybackState::Stopped => {
                     if let Some(idx) = self.current_index {
@@ -189,12 +250,16 @@ impl CoreState {
                 if self.state == PlaybackState::Playing || self.state == PlaybackState::Loading {
                     let _ = self.audio.send(AudioCommand::Pause);
                     self.state = PlaybackState::Paused;
+                    self.session_dirty = true;
+                    self.save_session_now();
                 }
             }
             PlayerCommand::TogglePlayPause => {
                 if self.state == PlaybackState::Playing {
                     let _ = self.audio.send(AudioCommand::Pause);
                     self.state = PlaybackState::Paused;
+                    self.session_dirty = true;
+                    self.save_session_now();
                 } else {
                     self.handle_command(PlayerCommand::Play);
                 }
@@ -204,6 +269,9 @@ impl CoreState {
                 self.state = PlaybackState::Stopped;
                 self.is_auto_advancing = false;
                 self.consecutive_failures = 0;
+                self.restored_position = None;
+                self.session_dirty = true;
+                self.save_session_now();
             }
             PlayerCommand::Next => {
                 if !self.queue.is_empty() {
@@ -246,7 +314,9 @@ impl CoreState {
                 self.state = PlaybackState::Playing;
             }
             PlayerCommand::Seek(target) => {
+                self.restored_position = (self.state == PlaybackState::Paused).then_some(target);
                 let _ = self.audio.send(AudioCommand::Seek(target));
+                self.session_dirty = true;
             }
             PlayerCommand::SetVolume(vol) => {
                 self.volume = vol.clamp(0.0, 1.0);
@@ -258,16 +328,60 @@ impl CoreState {
             PlayerCommand::ReplaceQueue(new_queue) => {
                 self.queue = new_queue;
                 self.consecutive_failures = 0;
+                self.restored_position = None;
                 if !self.queue.is_empty() {
                     self.load_track(0, true, false);
                 } else {
                     self.current_index = None;
                     self.state = PlaybackState::Stopped;
                     let _ = self.audio.send(AudioCommand::Stop);
+                    self.session_dirty = true;
+                    self.save_session_now();
                 }
+            }
+            PlayerCommand::RestoreQueue {
+                queue,
+                current_index,
+                position,
+            } => {
+                self.queue = queue;
+                self.consecutive_failures = 0;
+                self.is_auto_advancing = false;
+                self.error_message = None;
+                if self.queue.is_empty() {
+                    self.current_index = None;
+                    self.state = PlaybackState::Stopped;
+                    self.restored_position = None;
+                    let _ = self.audio.send(AudioCommand::Stop);
+                } else {
+                    let idx = current_index.filter(|&i| i < self.queue.len()).unwrap_or(0);
+                    self.current_index = Some(idx);
+                    self.current_generation = self.current_generation.wrapping_add(1);
+                    let generation = self.current_generation;
+                    // Stay Paused so AudioEvent::Loaded updates metadata without auto-playing.
+                    self.state = PlaybackState::Paused;
+                    self.restored_position = Some(position);
+
+                    let track = &self.queue[idx];
+                    self.format_line = format!("{} • {}", track.artist, track.title);
+                    self.current_duration = track.duration;
+
+                    let _ = self.audio.send(AudioCommand::Load {
+                        path: track.path.clone(),
+                        generation,
+                        start: position,
+                        autoplay: false,
+                    });
+                }
+                self.session_dirty = false;
+            }
+            PlayerCommand::EnableSessionSaving(path) => {
+                self.session_path = Some(path);
             }
             PlayerCommand::RandomizeQueue => {
                 randomize_after_current(&mut self.queue, self.current_index);
+                self.session_dirty = true;
+                self.save_session_now();
             }
             PlayerCommand::SetRepeat(mode) => {
                 self.repeat_mode = mode;
@@ -276,6 +390,9 @@ impl CoreState {
                 // Handled at library scan level
             }
             PlayerCommand::Quit => {
+                if self.session_dirty || self.state == PlaybackState::Playing {
+                    self.save_session_now();
+                }
                 let _ = self.audio.send(AudioCommand::Shutdown);
                 return false;
             }
@@ -384,6 +501,8 @@ impl CoreState {
     fn publish_snapshot(&mut self) {
         let position = if self.state == PlaybackState::Stopped {
             Duration::ZERO
+        } else if let Some(restored) = self.restored_position {
+            restored
         } else {
             self.audio.status().position()
         };
@@ -565,6 +684,7 @@ fn run_core_loop(
         state.process_audio_events();
         state.check_track_ended();
         state.publish_snapshot();
+        state.maybe_save_playing_position();
     }
 }
 
@@ -707,5 +827,74 @@ mod tests {
             previous.position,
             previous.position,
         ));
+    }
+
+    #[test]
+    fn restore_queue_leaves_player_paused_at_saved_index_and_position() {
+        let (audio, _null_sink) = AudioThread::spawn_null(48_000).expect("spawn null audio");
+        let player = PlayerCore::spawn(audio, Box::new(|| {}));
+
+        let queue = vec![
+            TrackItem::simple(1, PathBuf::from("/fake/01.flac")),
+            TrackItem::simple(2, PathBuf::from("/fake/02.flac")),
+            TrackItem::simple(3, PathBuf::from("/fake/03.flac")),
+        ];
+        let target_pos = Duration::from_millis(65_432);
+
+        player
+            .send(PlayerCommand::RestoreQueue {
+                queue: queue.clone(),
+                current_index: Some(1),
+                position: target_pos,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut snap = player.snapshot();
+        while (snap.queue.len() != 3 || snap.current_index != Some(1)) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            snap = player.snapshot();
+        }
+
+        assert_eq!(snap.queue, queue);
+        assert_eq!(snap.current_index, Some(1));
+        assert_eq!(snap.state, PlaybackState::Paused);
+        assert_eq!(snap.position, target_pos);
+    }
+
+    #[test]
+    fn session_saving_writes_on_replace_and_quit() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "statistical_player_core_session_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let session_path = temp_dir.join("session.toml");
+
+        {
+            let (audio, _null_sink) = AudioThread::spawn_null(48_000).expect("spawn null audio");
+            let player = PlayerCore::spawn(audio, Box::new(|| {}));
+            player
+                .send(PlayerCommand::EnableSessionSaving(session_path.clone()))
+                .unwrap();
+            player
+                .send(PlayerCommand::ReplaceQueue(vec![
+                    TrackItem::simple(1, PathBuf::from("/fake/a.flac")),
+                    TrackItem::simple(2, PathBuf::from("/fake/b.flac")),
+                ]))
+                .unwrap();
+            // Dropping PlayerHandle sends Quit and joins the core thread.
+        }
+
+        let loaded = Session::load_from(&session_path);
+        assert_eq!(
+            loaded.queue,
+            vec![PathBuf::from("/fake/a.flac"), PathBuf::from("/fake/b.flac")]
+        );
+        assert_eq!(loaded.current_index, Some(0));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

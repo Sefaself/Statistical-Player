@@ -51,6 +51,14 @@ pub enum PlayerCommand {
     SetVolume(f32),
     SetSpeed(f32),
     ReplaceQueue(Vec<TrackItem>),
+    /// Restores a previously saved queue paused at `current_index` and `position`.
+    RestoreQueue {
+        queue: Vec<TrackItem>,
+        current_index: Option<usize>,
+        position: Duration,
+    },
+    /// Enables debounced atomic session saving to the given path on the core thread.
+    EnableSessionSaving(PathBuf),
     RandomizeQueue,
     SetRepeat(RepeatMode),
     OpenFolder(PathBuf),

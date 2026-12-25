@@ -7,10 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{CentralPanel, RichText, containers::panel::Panel};
 
-use crate::core::{PlayerCommand, PlayerHandle, PlayerSnapshot, Settings, ThemeSetting, TrackItem};
+use crate::core::{
+    PlayerCommand, PlayerHandle, PlayerSnapshot, Session, Settings, ThemeSetting, TrackItem,
+};
 use crate::library::art::generate_album_thumbnails;
 use crate::library::db::open_default_db;
-use crate::library::query::{AlbumOrder, AlbumRow, load_album_rows, load_album_tracks};
+use crate::library::query::{
+    AlbumOrder, AlbumRow, RestoredQueue, load_album_rows, load_album_tracks, restore_session_tracks,
+};
 use crate::library::store::{ScanProgress, sync_library};
 use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
@@ -53,6 +57,8 @@ pub struct StatisticalPlayerApp {
     scan_progress: Option<ScanProgress>,
     scan_rx: Option<Receiver<LibraryScanEvent>>,
     scan_handle: Option<std::thread::JoinHandle<()>>,
+    restore_rx: Option<Receiver<RestoredQueue>>,
+    restore_handle: Option<std::thread::JoinHandle<()>>,
     window_visible: Arc<AtomicBool>,
 }
 
@@ -65,11 +71,10 @@ impl StatisticalPlayerApp {
         configure_theming(&cc.egui_ctx, settings.theme);
 
         let snapshot = player.snapshot();
-        let initial_folder = settings
-            .last_opened_folder
-            .as_ref()
-            .filter(|p| p.is_dir())
-            .cloned();
+
+        if let Some(session_path) = Session::default_path() {
+            let _ = player.send(PlayerCommand::EnableSessionSaving(session_path));
+        }
 
         let mut app = Self {
             settings,
@@ -92,16 +97,42 @@ impl StatisticalPlayerApp {
             scan_progress: None,
             scan_rx: None,
             scan_handle: None,
+            restore_rx: None,
+            restore_handle: None,
             window_visible: Arc::new(AtomicBool::new(true)),
         };
 
         app.start_library_scan(&cc.egui_ctx);
-
-        if let Some(folder) = initial_folder {
-            app.start_loading_folder(folder, &cc.egui_ctx);
-        }
+        app.start_session_restore(&cc.egui_ctx);
 
         app
+    }
+
+    fn start_session_restore(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = unbounded();
+        let ctx_clone = ctx.clone();
+
+        self.restore_rx = Some(rx);
+        self.restore_handle = std::thread::Builder::new()
+            .name("session-restore".to_string())
+            .spawn(move || {
+                let session = Session::load();
+                if session.queue.is_empty() {
+                    return;
+                }
+                let start = std::time::Instant::now();
+                let conn = open_default_db().ok();
+                let restored = restore_session_tracks(conn.as_ref(), &session);
+                tracing::info!(
+                    "Restored {} tracks ({} dropped) in {:?}",
+                    restored.tracks.len(),
+                    restored.dropped,
+                    start.elapsed()
+                );
+                let _ = tx.send(restored);
+                ctx_clone.request_repaint();
+            })
+            .ok();
     }
 
     fn start_folder_picker(&mut self, mode: FolderPickMode, ctx: &egui::Context) {
@@ -203,9 +234,6 @@ impl StatisticalPlayerApp {
     }
 
     fn start_loading_folder(&mut self, folder: PathBuf, ctx: &egui::Context) {
-        self.settings.last_opened_folder = Some(folder.clone());
-        let _ = self.settings.save();
-
         self.ui_tracks.clear();
         self.is_loading = true;
         self.display_core_queue = false;
@@ -313,6 +341,30 @@ impl StatisticalPlayerApp {
             self.loader_rx = None;
             if let Some(h) = self.loader_handle.take() {
                 let _ = h.join();
+            }
+        }
+
+        // 3. Poll background session restore result
+        if let Some(ref rx) = self.restore_rx
+            && let Ok(restored) = rx.try_recv()
+        {
+            self.restore_rx = None;
+            if let Some(h) = self.restore_handle.take() {
+                let _ = h.join();
+            }
+            // Do not overwrite a queue the user already started loading/playing.
+            let user_has_queue = self.loader_rx.is_some()
+                || !self.ui_tracks.is_empty()
+                || self.display_core_queue
+                || !self.snapshot.queue.is_empty();
+            if !user_has_queue && !restored.tracks.is_empty() {
+                let _ = self.player.send(PlayerCommand::RestoreQueue {
+                    queue: restored.tracks,
+                    current_index: restored.current_index,
+                    position: restored.position,
+                });
+                self.display_core_queue = true;
+                self.queue_generation += 1;
             }
         }
     }

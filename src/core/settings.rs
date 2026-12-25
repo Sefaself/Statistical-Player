@@ -43,7 +43,8 @@ pub struct Settings {
     /// Configured library root paths.
     #[serde(default)]
     pub library_roots: Vec<PathBuf>,
-    /// Last opened folder (remembered in Phase 1 before SQLite library is active).
+    /// Last opened folder from Phase 1. Kept for backward compatibility; ignored on startup.
+    #[serde(default)]
     pub last_opened_folder: Option<PathBuf>,
 }
 
@@ -215,5 +216,34 @@ battery_saver = false
 "#;
         let decoded: Settings = toml::from_str(old_toml).expect("deserialization failed");
         assert!(decoded.follow_playing_track);
+    }
+
+    #[test]
+    fn settings_without_or_with_last_opened_folder_deserialize() {
+        let without = r#"
+theme = "dark"
+window_width = 1024.0
+window_height = 680.0
+keep_playing_in_background = true
+visualizer_fps = 30
+battery_saver = false
+"#;
+        let decoded: Settings = toml::from_str(without).expect("deserialize without field");
+        assert_eq!(decoded.last_opened_folder, None);
+
+        let with = r#"
+theme = "dark"
+window_width = 1024.0
+window_height = 680.0
+keep_playing_in_background = true
+visualizer_fps = 30
+battery_saver = false
+last_opened_folder = "/old/music"
+"#;
+        let decoded_with: Settings = toml::from_str(with).expect("deserialize with field");
+        assert_eq!(
+            decoded_with.last_opened_folder,
+            Some(PathBuf::from("/old/music"))
+        );
     }
 }
