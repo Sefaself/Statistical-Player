@@ -2,8 +2,10 @@
 //!
 //! Reads from SQLite without touching audio files on disk.
 
-use crate::core::TrackItem;
-use rusqlite::Connection;
+use crate::core::{Session, TrackItem};
+use crate::library::loader::read_track_tags;
+use rusqlite::{Connection, params_from_iter};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
@@ -120,6 +122,185 @@ pub fn load_album_tracks(conn: &Connection, album_id: i64) -> rusqlite::Result<V
     Ok(rows)
 }
 
+/// Maximum number of paths per SQLite `IN (...)` batch lookup.
+/// Stays comfortably below SQLite's historical 999-parameter limit.
+const PATH_LOOKUP_BATCH_SIZE: usize = 500;
+
+/// Loads non-missing tracks for the given `paths` in batched SQLite queries.
+///
+/// Returns a map keyed by exact file path so callers can preserve any queue order.
+pub fn load_tracks_by_paths(
+    conn: &Connection,
+    paths: &[PathBuf],
+) -> rusqlite::Result<HashMap<PathBuf, TrackItem>> {
+    let mut found = HashMap::with_capacity(paths.len());
+    if paths.is_empty() {
+        return Ok(found);
+    }
+
+    for chunk in paths.chunks(PATH_LOOKUP_BATCH_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT t.id, t.path, t.track_no, t.disc_no, t.title, t.artist, t.album,
+                    t.year, t.duration_ms, COALESCE(ts.play_count, 0), t.codec,
+                    t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps
+             FROM tracks t
+             LEFT JOIN track_stats ts ON ts.track_id = t.id
+             WHERE t.missing = 0 AND t.path IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<String> = chunk
+            .iter()
+            .filter_map(|p| p.to_str().map(|s| s.to_string()))
+            .collect();
+        if params.len() != chunk.len() {
+            // Non-UTF-8 paths cannot match TEXT column values; skip them in the DB lookup
+            // so the caller can fall back to reading tags from disk.
+            let utf8_placeholders = std::iter::repeat_n("?", params.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if params.is_empty() {
+                continue;
+            }
+            let utf8_sql = format!(
+                "SELECT t.id, t.path, t.track_no, t.disc_no, t.title, t.artist, t.album,
+                        t.year, t.duration_ms, COALESCE(ts.play_count, 0), t.codec,
+                        t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps
+                 FROM tracks t
+                 LEFT JOIN track_stats ts ON ts.track_id = t.id
+                 WHERE t.missing = 0 AND t.path IN ({utf8_placeholders})"
+            );
+            let mut utf8_stmt = conn.prepare(&utf8_sql)?;
+            let rows = utf8_stmt.query_map(params_from_iter(params.iter()), row_to_track_item)?;
+            for row in rows {
+                let item = row?;
+                found.insert(item.path.clone(), item);
+            }
+            continue;
+        }
+
+        let rows = stmt.query_map(params_from_iter(params.iter()), row_to_track_item)?;
+        for row in rows {
+            let item = row?;
+            found.insert(item.path.clone(), item);
+        }
+    }
+
+    Ok(found)
+}
+
+fn row_to_track_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackItem> {
+    let id: i64 = row.get(0)?;
+    let path: String = row.get(1)?;
+    let album: Option<String> = row.get(6)?;
+    let duration_ms: i64 = row.get(8)?;
+    let play_count: i64 = row.get(9)?;
+    let channels: i64 = row.get(13)?;
+
+    Ok(TrackItem {
+        id: id.max(0) as u64,
+        path: PathBuf::from(path),
+        track_no: row.get(2)?,
+        disc_no: row.get(3)?,
+        title: row.get(4)?,
+        artist: row.get(5)?,
+        album: album.unwrap_or_else(|| "Unknown Album".to_string()),
+        year: row.get(7)?,
+        duration: Duration::from_millis(duration_ms.max(0) as u64),
+        play_count: play_count.max(0) as u32,
+        codec: row.get(10)?,
+        sample_rate: row.get(11)?,
+        bit_depth: row.get(12)?,
+        channels: channels.clamp(0, u16::MAX as i64) as u16,
+        bitrate_kbps: row.get(14)?,
+    })
+}
+
+/// Result of resolving a saved [`Session`] into playable `TrackItem`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredQueue {
+    pub tracks: Vec<TrackItem>,
+    pub current_index: Option<usize>,
+    pub position: Duration,
+    pub dropped: usize,
+}
+
+/// Resolves `session.queue` into `TrackItem`s in saved play order.
+///
+/// Paths are looked up in `conn` (when available) using batched queries instead of
+/// one query per track. Existing files missing from the DB fall back to reading tags
+/// via `lofty` (`read_track_tags`), and missing files are dropped and counted.
+pub fn restore_session_tracks(conn: Option<&Connection>, session: &Session) -> RestoredQueue {
+    if session.queue.is_empty() {
+        return RestoredQueue {
+            tracks: Vec::new(),
+            current_index: None,
+            position: Duration::ZERO,
+            dropped: 0,
+        };
+    }
+
+    let db_tracks = conn
+        .and_then(|c| load_tracks_by_paths(c, &session.queue).ok())
+        .unwrap_or_default();
+
+    let saved_index = session.current_index;
+    let mut tracks = Vec::with_capacity(session.queue.len());
+    let mut new_current_index = None;
+    let mut kept_saved_track = false;
+    let mut dropped = 0usize;
+
+    for (i, path) in session.queue.iter().enumerate() {
+        if !path.is_file() {
+            dropped += 1;
+            continue;
+        }
+
+        let item = if let Some(cached) = db_tracks.get(path) {
+            cached.clone()
+        } else if let Ok(scanned) = read_track_tags(path) {
+            scanned.track
+        } else {
+            TrackItem::simple(0, path.clone())
+        };
+
+        let next_pos = tracks.len();
+        if saved_index == Some(i) {
+            new_current_index = Some(next_pos);
+            kept_saved_track = true;
+        } else if new_current_index.is_none()
+            && let Some(s) = saved_index
+            && i > s
+        {
+            new_current_index = Some(next_pos);
+        }
+
+        tracks.push(item);
+    }
+
+    if !tracks.is_empty() && new_current_index.is_none() && saved_index.is_some() {
+        new_current_index = Some(tracks.len() - 1);
+    }
+    if tracks.is_empty() {
+        new_current_index = None;
+    }
+
+    let position = if kept_saved_track {
+        Duration::from_millis(session.position_ms)
+    } else {
+        Duration::ZERO
+    };
+
+    RestoredQueue {
+        tracks,
+        current_index: new_current_index,
+        position,
+        dropped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +370,175 @@ mod tests {
         // Manual stub currently falls back to Alphabetical.
         let manual_rows = load_album_rows(&conn, AlbumOrder::Manual).unwrap();
         assert_eq!(manual_rows, rows);
+    }
+
+    #[test]
+    fn restore_session_mixes_db_known_unknown_and_deleted_files() {
+        let dir = TestDir::new("restore_mix");
+        let conn = open_db(&dir.path).unwrap();
+
+        let known_path = dir.path.join("01_known.wav");
+        let unknown_path = dir.path.join("02_unknown.wav");
+        let deleted_path = dir.path.join("03_deleted.wav");
+        let trailing_known_path = dir.path.join("04_trailing.wav");
+
+        fs::write(&known_path, b"not-a-real-wav").unwrap();
+        fs::write(&unknown_path, b"not-a-real-wav").unwrap();
+        fs::write(&trailing_known_path, b"not-a-real-wav").unwrap();
+
+        conn.execute("INSERT INTO roots (path) VALUES (?1)", [dir.path.to_str().unwrap()])
+            .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO albums (root_id, path, title, artist, year, track_count, duration_ms, added_at)
+             VALUES (?1, ?2, 'Test Album', 'Test Artist', 2024, 2, 240000, 0)",
+            params![root_id, dir.path.to_str().unwrap()],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO tracks (
+                album_id, album_index, path, file_size, mtime_ms,
+                title, artist, album_artist, album, track_no, disc_no, year,
+                duration_ms, codec, sample_rate, bit_depth, channels, bitrate_kbps,
+                lrc_path, missing, added_at
+             ) VALUES (
+                ?1, 0, ?2, 100, 1,
+                'DB Known Title', 'DB Artist', 'DB Artist', 'Test Album', 1, 1, 2024,
+                120000, 'WAV', 44100, 16, 2, 1411,
+                NULL, 0, 0
+             )",
+            params![album_id, known_path.to_str().unwrap()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO tracks (
+                album_id, album_index, path, file_size, mtime_ms,
+                title, artist, album_artist, album, track_no, disc_no, year,
+                duration_ms, codec, sample_rate, bit_depth, channels, bitrate_kbps,
+                lrc_path, missing, added_at
+             ) VALUES (
+                ?1, 1, ?2, 100, 1,
+                'DB Trailing Title', 'DB Artist', 'DB Artist', 'Test Album', 4, 1, 2024,
+                120000, 'WAV', 44100, 16, 2, 1411,
+                NULL, 0, 0
+             )",
+            params![album_id, trailing_known_path.to_str().unwrap()],
+        )
+        .unwrap();
+
+        // Play order intentionally differs from album_index and includes a deleted file before current_index.
+        let session = Session {
+            queue: vec![
+                deleted_path.clone(),
+                trailing_known_path.clone(),
+                unknown_path.clone(),
+                known_path.clone(),
+            ],
+            current_index: Some(2),
+            position_ms: 42_500,
+        };
+
+        let restored = restore_session_tracks(Some(&conn), &session);
+        assert_eq!(restored.dropped, 1);
+        assert_eq!(restored.tracks.len(), 3);
+        assert_eq!(restored.tracks[0].title, "DB Trailing Title");
+        assert_eq!(restored.tracks[1].path, unknown_path);
+        assert_eq!(restored.tracks[2].title, "DB Known Title");
+        assert_eq!(restored.current_index, Some(1));
+        assert_eq!(restored.position, Duration::from_millis(42_500));
+
+        // If the saved current track itself was deleted, select the next surviving track and reset position.
+        let session_deleted_current = Session {
+            queue: vec![known_path.clone(), deleted_path, trailing_known_path],
+            current_index: Some(1),
+            position_ms: 30_000,
+        };
+        let restored_deleted = restore_session_tracks(Some(&conn), &session_deleted_current);
+        assert_eq!(restored_deleted.dropped, 1);
+        assert_eq!(restored_deleted.tracks.len(), 2);
+        assert_eq!(restored_deleted.current_index, Some(1));
+        assert_eq!(restored_deleted.position, Duration::ZERO);
+    }
+
+    #[test]
+    fn restore_session_without_db_still_loads_existing_files() {
+        let dir = TestDir::new("restore_no_db");
+        let track_path = dir.path.join("song.wav");
+        fs::write(&track_path, b"not-a-real-wav").unwrap();
+
+        let session = Session {
+            queue: vec![track_path.clone()],
+            current_index: Some(0),
+            position_ms: 5_000,
+        };
+
+        let restored = restore_session_tracks(None, &session);
+        assert_eq!(restored.dropped, 0);
+        assert_eq!(restored.tracks.len(), 1);
+        assert_eq!(restored.tracks[0].path, track_path);
+        assert_eq!(restored.current_index, Some(0));
+        assert_eq!(restored.position, Duration::from_millis(5_000));
+    }
+
+    #[test]
+    fn restore_large_queue_from_db_is_fast() {
+        let dir = TestDir::new("restore_perf");
+        let conn = open_db(&dir.path).unwrap();
+
+        conn.execute("INSERT INTO roots (path) VALUES (?1)", [dir.path.to_str().unwrap()])
+            .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO albums (root_id, path, title, artist, year, track_count, duration_ms, added_at)
+             VALUES (?1, ?2, 'Big Album', 'Big Artist', 2024, 2670, 0, 0)",
+            params![root_id, dir.path.to_str().unwrap()],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+
+        let mut paths = Vec::with_capacity(2670);
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO tracks (
+                        album_id, album_index, path, file_size, mtime_ms,
+                        title, artist, album_artist, album, track_no, disc_no, year,
+                        duration_ms, codec, sample_rate, bit_depth, channels, bitrate_kbps,
+                        lrc_path, missing, added_at
+                     ) VALUES (
+                        ?1, ?2, ?3, 100, 1,
+                        ?4, 'Big Artist', 'Big Artist', 'Big Album', ?2, 1, 2024,
+                        180000, 'FLAC', 44100, 16, 2, 900,
+                        NULL, 0, 0
+                     )",
+                )
+                .unwrap();
+            for i in 0..2670usize {
+                let p = dir.path.join(format!("track_{i:04}.flac"));
+                stmt.execute(params![
+                    album_id,
+                    i as i64,
+                    p.to_str().unwrap(),
+                    format!("Track {i:04}")
+                ])
+                .unwrap();
+                paths.push(p);
+            }
+        }
+        tx.commit().unwrap();
+
+        let start = std::time::Instant::now();
+        let map = load_tracks_by_paths(&conn, &paths).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(map.len(), 2670);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "batched DB lookup for 2,670 tracks took {elapsed:?}"
+        );
     }
 
     #[test]
