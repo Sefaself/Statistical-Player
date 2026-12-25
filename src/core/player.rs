@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::audio::{AudioCommand, AudioEvent, AudioThread};
@@ -509,9 +510,22 @@ impl CoreState {
             self.audio.status().position()
         };
 
+        let snapshot_state = if self.state == PlaybackState::Playing
+            && !self
+                .audio
+                .status()
+                .shared()
+                .output_enabled
+                .load(Ordering::Relaxed)
+        {
+            PlaybackState::Loading
+        } else {
+            self.state
+        };
+
         let current_snap = PlayerSnapshot {
             version: self.version,
-            state: self.state,
+            state: snapshot_state,
             queue: self.queue.clone(),
             current_index: self.current_index,
             position,

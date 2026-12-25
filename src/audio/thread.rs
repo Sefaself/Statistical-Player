@@ -465,8 +465,12 @@ fn run_audio_thread_loop(
 
         // Active playback handling
         if is_playing {
-            // Refill buffer when below about half
-            if engine.is_buffer_below_half() {
+            // While pre-rolling, keep filling until the threshold or EOF; otherwise
+            // refill when below about half.
+            if engine.is_prerolling() {
+                engine.fill_buffer();
+                engine.check_preroll();
+            } else if engine.is_buffer_below_half() {
                 engine.fill_buffer();
             }
 

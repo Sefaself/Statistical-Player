@@ -43,6 +43,10 @@ pub struct CallbackShared {
     pub peak_r_bits: AtomicU32,
     /// Whether output is currently paused (fading to silence).
     pub paused: AtomicBool,
+    /// Whether audible output is enabled. Set to `false` during pre-roll after
+    /// load/seek so the callback outputs silence without consuming frames,
+    /// advancing position, or counting underruns.
+    pub output_enabled: AtomicBool,
 }
 
 impl Default for CallbackShared {
@@ -58,6 +62,7 @@ impl Default for CallbackShared {
             peak_l_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_r_bits: AtomicU32::new(0.0_f32.to_bits()),
             paused: AtomicBool::new(false),
+            output_enabled: AtomicBool::new(true),
         }
     }
 }
@@ -299,6 +304,15 @@ fn next_output_frame(
         }
     }
 
+    // 1b. Pre-roll gate: after any pending flush discard completes, output silence
+    // without popping samples, advancing position, or counting underruns until the
+    // engine enables output. Keep current_gain at 0.0 so release fades in over 10 ms.
+    if !shared.output_enabled.load(Ordering::Relaxed) {
+        *current_gain = 0.0;
+        *dry = false;
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
     // 2. Normal playback (including fade-in from 0.0 after flush or resume, and fade-out on pause)
     if let (Ok(l), Ok(r)) = (consumer.pop(), consumer.pop()) {
         *current_consumed += 1;
@@ -501,6 +515,10 @@ impl NullSink {
 
         drain_discard(consumer, &self.shared);
         let mut dry = self.dry.lock().unwrap();
+        if !self.shared.output_enabled.load(Ordering::Relaxed) {
+            *dry = false;
+            return 0;
+        }
 
         let mut consumed = 0;
         let mut drained = 0;

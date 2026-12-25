@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
 use crate::audio::resampler::AudioResampler;
@@ -23,6 +23,12 @@ pub fn ring_buffer_capacity(sample_rate: u32) -> usize {
 /// Fixed hardware drain tail duration (200 ms) to ensure the device DAC and OS audio mixer
 /// finish playing all buffered samples before declaring the track ended.
 pub const DRAIN_TAIL_DURATION: Duration = Duration::from_millis(200);
+
+/// Ring buffer fill threshold required to exit pre-roll before audible output begins.
+pub const PREROLL_FILL_PERCENT: u8 = 80;
+
+/// Maximum time spent in pre-roll before enabling audible output anyway.
+pub const PREROLL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Top-level audio engine.
 pub struct AudioEngine {
@@ -44,6 +50,7 @@ pub struct AudioEngine {
     flushing_zeros_remaining: usize,
     filter_flushed: bool,
     source_end_of_stream: bool,
+    preroll_started_at: Option<Instant>,
     last_error: Option<String>,
 }
 
@@ -78,6 +85,7 @@ impl AudioEngine {
             flushing_zeros_remaining: 0,
             filter_flushed: false,
             source_end_of_stream: false,
+            preroll_started_at: None,
             last_error: None,
         })
     }
@@ -108,6 +116,7 @@ impl AudioEngine {
             flushing_zeros_remaining: 0,
             filter_flushed: false,
             source_end_of_stream: false,
+            preroll_started_at: None,
             last_error: None,
         };
 
@@ -205,6 +214,7 @@ impl AudioEngine {
                 self.frames_written += (read / 2) as u64;
             }
 
+            self.check_preroll();
             self.arm_underruns_if_playing();
             return !self.is_track_ended();
         }
@@ -401,6 +411,7 @@ impl AudioEngine {
             break;
         }
 
+        self.check_preroll();
         self.arm_underruns_if_playing();
         !self.is_track_ended()
     }
@@ -408,13 +419,68 @@ impl AudioEngine {
     /// Arms underrun counting once audio is actually flowing again.
     ///
     /// Called at the end of `fill_buffer`, after the ring buffer has been refilled.
-    /// While paused we stay disarmed so the callback's drain does not count, and we
+    /// While paused or pre-rolling we stay disarmed so silence does not count, and we
     /// wait until the callback has consumed past the flush discard target so the
     /// refill gap right after a seek/load is not reported as starvation.
     fn arm_underruns_if_playing(&self) {
-        if self.flush_discard_complete() && !self.shared.paused.load(Ordering::Relaxed) {
+        if self.preroll_started_at.is_none()
+            && self.flush_discard_complete()
+            && !self.shared.paused.load(Ordering::Relaxed)
+        {
             self.shared.underrun_armed.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Enters pre-roll: keeps the audio callback outputting silence until the ring
+    /// buffer hits `PREROLL_FILL_PERCENT`, EOF is reached, or `PREROLL_TIMEOUT` expires.
+    pub fn begin_preroll(&mut self) {
+        self.preroll_started_at = Some(Instant::now());
+        self.shared.output_enabled.store(false, Ordering::Release);
+        self.shared.underrun_armed.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns `true` while the engine is waiting in pre-roll before enabling output.
+    pub fn is_prerolling(&self) -> bool {
+        self.preroll_started_at.is_some()
+    }
+
+    /// Evaluates whether pre-roll can finish now using the current wall clock.
+    /// Returns `true` if still pre-rolling, `false` otherwise.
+    pub fn check_preroll(&mut self) -> bool {
+        self.check_preroll_at(Instant::now())
+    }
+
+    /// Evaluates whether pre-roll can finish at `now`.
+    /// Returns `true` if still pre-rolling, `false` otherwise.
+    pub fn check_preroll_at(&mut self, now: Instant) -> bool {
+        let Some(started_at) = self.preroll_started_at else {
+            return false;
+        };
+
+        let fill = self.buffer_fill_percent();
+        let elapsed = now.saturating_duration_since(started_at);
+        let reason = if fill >= PREROLL_FILL_PERCENT {
+            Some("threshold")
+        } else if self.track_end_frame.is_some() {
+            Some("eof")
+        } else if elapsed >= PREROLL_TIMEOUT {
+            Some("timeout")
+        } else {
+            None
+        };
+
+        if let Some(reason) = reason {
+            self.preroll_started_at = None;
+            info!(
+                "Pre-roll finished in {:?} (fill={}%, reason={})",
+                elapsed, fill, reason
+            );
+            self.shared.output_enabled.store(true, Ordering::Release);
+            self.arm_underruns_if_playing();
+            return false;
+        }
+
+        true
     }
 
     /// True once the callback has consumed past the last flush discard target.
@@ -479,8 +545,8 @@ impl AudioEngine {
 
     /// Flushes currently buffered audio and signals the audio callback to discard old samples.
     pub fn flush(&mut self) {
-        // A dry callback during the refill that follows is not a real underrun.
-        self.shared.underrun_armed.store(false, Ordering::Relaxed);
+        // A dry callback during the refill/pre-roll that follows is not a real underrun.
+        self.begin_preroll();
         // Publish discard target so the callback drops any buffered unplayed samples
         self.shared
             .discard_target
@@ -509,8 +575,11 @@ impl AudioEngine {
         self.sink.play()?;
         // Resuming: the buffer was filled before the pause, so a dry callback
         // from here on is a real starvation episode (e.g. a spun-down disk).
-        // After a flush, wait until the callback has discarded the old audio.
-        if self.current_source.is_some() && self.flush_discard_complete() {
+        // After a flush, wait until pre-roll finishes and old audio is discarded.
+        if self.current_source.is_some()
+            && self.preroll_started_at.is_none()
+            && self.flush_discard_complete()
+        {
             self.shared.underrun_armed.store(true, Ordering::Relaxed);
         }
         Ok(())
