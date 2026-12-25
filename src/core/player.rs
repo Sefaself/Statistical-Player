@@ -115,6 +115,11 @@ struct CoreState {
     coverflow_album_id: Option<i64>,
     /// Last vertical scroll offset of the queue table in logical points.
     queue_scroll_offset: f32,
+    /// Whether the restored current track has not been sent to the audio thread yet.
+    ///
+    /// Deferring `AudioCommand::Load` until the user presses Play prevents the paused
+    /// audio callback from draining the beginning of the ring buffer before playback.
+    restored_needs_load: bool,
     /// Whether the current session state has unsaved changes since startup/last save.
     session_dirty: bool,
 }
@@ -150,6 +155,7 @@ impl CoreState {
             session_path: None,
             coverflow_album_id: None,
             queue_scroll_offset: 0.0,
+            restored_needs_load: false,
             session_dirty: false,
         }
     }
@@ -185,6 +191,7 @@ impl CoreState {
         self.is_auto_advancing = is_auto_advance;
         self.state = PlaybackState::Loading;
         self.error_message = None;
+        self.restored_needs_load = false;
 
         let track = &self.queue[index];
         self.format_line = format!("{} • {}", track.artist, track.title);
@@ -204,8 +211,14 @@ impl CoreState {
         match cmd {
             PlayerCommand::Play | PlayerCommand::Resume => match self.state {
                 PlaybackState::Paused => {
-                    let _ = self.audio.send(AudioCommand::Play);
-                    self.state = PlaybackState::Playing;
+                    if self.restored_needs_load {
+                        if let Some(idx) = self.current_index {
+                            self.load_track(idx, true, false);
+                        }
+                    } else {
+                        let _ = self.audio.send(AudioCommand::Play);
+                        self.state = PlaybackState::Playing;
+                    }
                 }
                 PlaybackState::Stopped => {
                     if let Some(idx) = self.current_index {
@@ -245,6 +258,7 @@ impl CoreState {
                 self.state = PlaybackState::Stopped;
                 self.is_auto_advancing = false;
                 self.consecutive_failures = 0;
+                self.restored_needs_load = false;
                 self.session_dirty = true;
                 self.save_session_now();
             }
@@ -284,9 +298,15 @@ impl CoreState {
                 }
             }
             PlayerCommand::Restart => {
-                let _ = self.audio.send(AudioCommand::Seek(Duration::ZERO));
-                let _ = self.audio.send(AudioCommand::Play);
-                self.state = PlaybackState::Playing;
+                if self.restored_needs_load {
+                    if let Some(idx) = self.current_index {
+                        self.load_track(idx, true, false);
+                    }
+                } else {
+                    let _ = self.audio.send(AudioCommand::Seek(Duration::ZERO));
+                    let _ = self.audio.send(AudioCommand::Play);
+                    self.state = PlaybackState::Playing;
+                }
             }
             PlayerCommand::Seek(target) => {
                 let _ = self.audio.send(AudioCommand::Seek(target));
@@ -322,25 +342,21 @@ impl CoreState {
                 if self.queue.is_empty() {
                     self.current_index = None;
                     self.state = PlaybackState::Stopped;
+                    self.restored_needs_load = false;
                     let _ = self.audio.send(AudioCommand::Stop);
                 } else {
                     let idx = current_index.filter(|&i| i < self.queue.len()).unwrap_or(0);
                     self.current_index = Some(idx);
                     self.current_generation = self.current_generation.wrapping_add(1);
-                    let generation = self.current_generation;
-                    // Stay Paused so AudioEvent::Loaded updates metadata without auto-playing.
                     self.state = PlaybackState::Paused;
+                    // Defer AudioCommand::Load until Play so the paused audio callback
+                    // does not drain the start of the track while sitting idle.
+                    self.restored_needs_load = true;
 
                     let track = &self.queue[idx];
                     self.format_line = format!("{} • {}", track.artist, track.title);
                     self.current_duration = track.duration;
-
-                    let _ = self.audio.send(AudioCommand::Load {
-                        path: track.path.clone(),
-                        generation,
-                        start: Duration::ZERO,
-                        autoplay: false,
-                    });
+                    let _ = self.audio.send(AudioCommand::Stop);
                 }
                 self.session_dirty = false;
             }
