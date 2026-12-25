@@ -347,6 +347,11 @@ fn test_no_underruns_while_paused_for_a_minute() {
 
     engine.pause().expect("pause");
     let mut buf = vec![0.0_f32; 1024 * 2];
+    // Render one block so the 10 ms fade-out completes.
+    sink.step_into(&mut buf);
+    let buffered_after_fade = engine.buffered_frames();
+    let position_after_fade = engine.position();
+
     // ~60 s of callbacks at 44.1 kHz.
     for _ in 0..2580 {
         sink.step_into(&mut buf);
@@ -354,8 +359,13 @@ fn test_no_underruns_while_paused_for_a_minute() {
 
     assert_eq!(
         engine.buffered_frames(),
-        0,
-        "paused audio should be drained"
+        buffered_after_fade,
+        "paused audio should stay buffered"
+    );
+    assert_eq!(
+        engine.position(),
+        position_after_fade,
+        "position must not advance while paused"
     );
     assert_eq!(
         engine.underruns(),
@@ -444,7 +454,7 @@ fn test_no_underruns_after_seek_and_track_change() {
         .seek(Duration::from_secs(2))
         .expect("seek while paused");
     for _ in 0..20 {
-        // Drains the whole post-flush buffer while paused.
+        // Fade-discards the old audio, then stays silent while paused.
         sink.step_into(&mut buf);
     }
     assert_eq!(
@@ -492,33 +502,45 @@ fn test_underruns_count_once_per_starvation_episode() {
 }
 
 #[test]
-fn test_resume_after_pause_counts_one_starvation() {
+fn test_resume_after_pause_continues_without_skipping() {
     let wav = write_underrun_track("resume.wav", 10.0);
     let (mut engine, sink) = AudioEngine::new_null(44100);
 
     engine.load_file(&wav).expect("load");
     engine.play().expect("play");
-    engine.pause().expect("pause");
-
-    // Pause for a minute: the buffer drains, but it is not a starvation episode.
     let mut buf = vec![0.0_f32; 1024 * 2];
+    sink.step_into(&mut buf);
+
+    engine.pause().expect("pause");
+    // Finish the fade-out, then hold paused for a long time.
+    sink.step_into(&mut buf);
+    let paused_position = engine.position();
     for _ in 0..2580 {
         sink.step_into(&mut buf);
     }
+    assert_eq!(
+        engine.position(),
+        paused_position,
+        "position moved while paused"
+    );
     assert_eq!(
         engine.underruns(),
         0,
         "paused callbacks counted as underruns"
     );
 
-    // Resume with an empty buffer and no refill yet: exactly one real episode.
+    // Resume: one rendered block should advance the position by only that block,
+    // not by the ~1.5 s buffer that was previously drained while paused.
     engine.play().expect("resume");
-    sink.step(1024);
+    sink.step_into(&mut buf);
+    let advance = engine.position().saturating_sub(paused_position);
+    assert!(
+        advance <= Duration::from_millis(30),
+        "resume skipped ahead by {advance:?} instead of ~one 1024-frame block plus 10 ms fade"
+    );
     assert_eq!(
         engine.underruns(),
-        1,
-        "starvation right after resume must count exactly once"
+        0,
+        "resuming from a buffered pause should not starve"
     );
-    sink.step(1024);
-    assert_eq!(engine.underruns(), 1, "one episode must count exactly once");
 }

@@ -273,6 +273,7 @@ fn next_output_frame(
     current_gain: &mut f32,
     ramp_rate: f32,
     target_gain: f32,
+    paused: bool,
     discard_target: u64,
     current_consumed: &mut u64,
     drain_frames_rendered: &mut u64,
@@ -309,6 +310,14 @@ fn next_output_frame(
     // engine enables output. Keep current_gain at 0.0 so release fades in over 10 ms.
     if !shared.output_enabled.load(Ordering::Relaxed) {
         *current_gain = 0.0;
+        *dry = false;
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    // 1c. Pause gate: once the fade-out has reached silence, stop consuming
+    // buffered audio so resuming continues at the paused position instead of
+    // skipping ahead by whatever was silently drained while paused.
+    if paused && *current_gain <= 0.0 {
         *dry = false;
         return (0.0, 0.0, 0.0, 0.0);
     }
@@ -360,7 +369,8 @@ fn render_callback_impl<T, F>(
 ) where
     F: Fn(f32) -> T,
 {
-    let target_gain = if shared.paused.load(Ordering::Relaxed) {
+    let paused = shared.paused.load(Ordering::Relaxed);
+    let target_gain = if paused {
         0.0
     } else {
         f32::from_bits(shared.volume_target_bits.load(Ordering::Relaxed))
@@ -382,6 +392,7 @@ fn render_callback_impl<T, F>(
             current_gain,
             ramp_rate,
             target_gain,
+            paused,
             discard_target,
             &mut current_consumed,
             &mut drain_frames_rendered,

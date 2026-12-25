@@ -333,8 +333,8 @@ fn test_audio_thread_paused_callbacks_are_not_underruns() {
         );
     }
 
-    // Thousands of callbacks while paused: the ring buffer drains to silence,
-    // but none of those frames are starvation.
+    // Hundreds of callbacks while paused: the callback fades out and then stays
+    // silent without draining the ring buffer, and none of those frames are starvation.
     let mut buf = vec![0.0_f32; 1024 * 2];
     for _ in 0..600 {
         null_sink.step_into(&mut buf);
