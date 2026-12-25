@@ -74,15 +74,15 @@ fn default_target_fps() -> u32 {
 }
 
 /// Selectable playback UI frame-rate targets.
-pub const TARGET_FPS_OPTIONS: [u32; 3] = [30, 60, 120];
+pub const TARGET_FPS_OPTIONS: [u32; 5] = [10, 20, 30, 60, 120];
 
 /// Maps any stored frame-rate value to the nearest selectable target.
 pub fn target_fps_choice(fps: u32) -> u32 {
-    match fps {
-        0..=45 => 30,
-        46..=90 => 60,
-        _ => 120,
-    }
+    TARGET_FPS_OPTIONS
+        .iter()
+        .copied()
+        .min_by_key(|option| option.abs_diff(fps))
+        .unwrap_or(60)
 }
 
 impl Settings {
@@ -174,12 +174,16 @@ mod tests {
 
     #[test]
     fn target_fps_choice_maps_to_supported_options() {
-        assert_eq!(TARGET_FPS_OPTIONS, [30, 60, 120]);
+        assert_eq!(TARGET_FPS_OPTIONS, [10, 20, 30, 60, 120]);
         for option in TARGET_FPS_OPTIONS {
             assert_eq!(target_fps_choice(option), option);
         }
-        assert_eq!(target_fps_choice(0), 30);
-        assert_eq!(target_fps_choice(15), 30);
+        assert_eq!(target_fps_choice(0), 10);
+        assert_eq!(target_fps_choice(5), 10);
+        assert_eq!(target_fps_choice(15), 10);
+        assert_eq!(target_fps_choice(16), 20);
+        assert_eq!(target_fps_choice(25), 20);
+        assert_eq!(target_fps_choice(26), 30);
         assert_eq!(target_fps_choice(45), 30);
         assert_eq!(target_fps_choice(46), 60);
         assert_eq!(target_fps_choice(90), 60);
