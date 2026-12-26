@@ -15,6 +15,19 @@ fn fixture_flac() -> PathBuf {
     PathBuf::from("tests/fixtures/flac_16bit.flac")
 }
 
+/// Polls until `done` returns true. CI runners can be slow, so tests wait for the
+/// audio thread instead of sleeping for a fixed time.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "Timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn test_audio_thread_load_play_reach_end() {
     let (audio, null_sink) =
@@ -151,24 +164,27 @@ fn test_audio_thread_seek() {
         .send(AudioCommand::Seek(Duration::from_millis(500)))
         .expect("Failed to send Seek");
 
-    std::thread::sleep(Duration::from_millis(30));
+    // Wait until the audio thread has handled the Seek.
+    wait_until("seek", || {
+        audio.status().position() >= Duration::from_millis(490)
+    });
 
     let pos = audio.status().position();
     assert!(
-        pos >= Duration::from_millis(490) && pos <= Duration::from_millis(550),
+        pos <= Duration::from_millis(550),
         "Position after seek was {:?}",
         pos
     );
     assert!(!audio.status().track_ended());
 
-    // Step null sink to discard stale buffered audio
-    null_sink.step(1);
-
-    // Wait for the audio thread (~100ms) to refill the emptied ring buffer
-    std::thread::sleep(Duration::from_millis(120));
-
-    // Advance sink by ~100ms (4410 frames) of newly refilled audio
-    null_sink.step(4410);
+    // Consume exactly 100ms (4410 frames) of post-seek audio. A step consumes nothing
+    // while pre-roll is active or the ring buffer is still refilling, so keep going
+    // instead of guessing how long the audio thread needs.
+    let mut remaining = 4410;
+    wait_until("post-seek audio", || {
+        remaining -= null_sink.step(remaining);
+        remaining == 0
+    });
 
     // Wait for the periodic audio thread tick (~100ms) to publish updated position
     let start_wait = std::time::Instant::now();
@@ -218,13 +234,11 @@ fn test_audio_thread_pause_and_resume() {
     audio
         .send(AudioCommand::Pause)
         .expect("Failed to send Pause");
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(audio.status().paused());
+    wait_until("Pause", || audio.status().paused());
 
     // Resume
     audio.send(AudioCommand::Play).expect("Failed to send Play");
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(!audio.status().paused());
+    wait_until("Play", || !audio.status().paused());
 }
 
 #[test]
