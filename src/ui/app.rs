@@ -683,6 +683,14 @@ impl eframe::App for StatisticalPlayerApp {
                         );
                     }
 
+                    if self.is_loading {
+                        ui.label(
+                            RichText::new(format!("Loading {} tracks...", self.ui_tracks.len()))
+                                .size(12.0)
+                                .color(tokens.secondary_text),
+                        );
+                    }
+
                     ui.add_space(12.0);
                     egui::Frame::new()
                         .fill(tokens.panel)
@@ -700,15 +708,6 @@ impl eframe::App for StatisticalPlayerApp {
                             );
                         });
                 });
-
-                if self.is_loading {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("Loading {} tracks...", self.ui_tracks.len()))
-                            .size(12.0)
-                            .color(tokens.secondary_text),
-                    );
-                }
             });
 
         // Bottom control bar + waveform seekbar (each is its own rounded block)
