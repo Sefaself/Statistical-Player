@@ -169,7 +169,7 @@ fn main() -> eframe::Result {
         std::env::consts::OS
     );
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_width, settings.window_height])
             .with_min_inner_size([960.0, 600.0])
@@ -177,10 +177,20 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    #[cfg(target_os = "windows")]
+    apply_windows_wgpu_defaults(&mut native_options.wgpu_options);
+
     eframe::run_native(
         "Statistical Player",
         native_options,
         Box::new(|cc| {
+            if let Some(render_state) = &cc.wgpu_render_state {
+                let info = render_state.adapter.get_info();
+                tracing::info!(
+                    "wgpu adapter selected: {}",
+                    eframe::egui_wgpu::adapter_info_summary(&info)
+                );
+            }
             let audio = AudioThread::spawn()
                 .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(format!("{e:#}")))?;
             let ctx = cc.egui_ctx.clone();
@@ -191,6 +201,41 @@ fn main() -> eframe::Result {
             Ok(Box::new(StatisticalPlayerApp::new(cc, settings, player)))
         }),
     )
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_wgpu_defaults(wgpu_options: &mut eframe::WgpuConfiguration) {
+    use eframe::egui_wgpu::WgpuSetup;
+    use eframe::wgpu;
+
+    // eframe enables Vulkan, DX12, Metal and GL by default; on Windows prefer
+    // DX12 with the DirectComposition visual swapchain so resizing stays smooth.
+    if let WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        let backends = windows_backend_choice(wgpu::Backends::from_env());
+        let presentation_system =
+            windows_presentation_system_choice(wgpu::Dx12SwapchainKind::from_env());
+        setup.instance_descriptor.backends = backends;
+        setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system = presentation_system;
+        tracing::info!(
+            "wgpu configuration: backends={backends:?}, dx12 presentation system={presentation_system:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_backend_choice(env_override: Option<eframe::wgpu::Backends>) -> eframe::wgpu::Backends {
+    env_override.unwrap_or(eframe::wgpu::Backends::DX12)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_presentation_system_choice(
+    env_override: Option<eframe::wgpu::Dx12SwapchainKind>,
+) -> eframe::wgpu::Dx12SwapchainKind {
+    env_override.unwrap_or(eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual)
 }
 
 fn to_db(amplitude: f32) -> f32 {
@@ -462,4 +507,31 @@ fn run_scan_cli(folder: &std::path::Path) {
     }
 
     let _ = handle.join();
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use eframe::wgpu;
+
+    #[test]
+    fn windows_defaults_to_dx12_and_visual() {
+        assert_eq!(windows_backend_choice(None), wgpu::Backends::DX12);
+        assert_eq!(
+            windows_presentation_system_choice(None),
+            wgpu::Dx12SwapchainKind::DxgiFromVisual
+        );
+    }
+
+    #[test]
+    fn windows_environment_overrides_are_respected() {
+        assert_eq!(
+            windows_backend_choice(Some(wgpu::Backends::VULKAN)),
+            wgpu::Backends::VULKAN
+        );
+        assert_eq!(
+            windows_presentation_system_choice(Some(wgpu::Dx12SwapchainKind::DxgiFromHwnd)),
+            wgpu::Dx12SwapchainKind::DxgiFromHwnd
+        );
+    }
 }
