@@ -169,6 +169,8 @@ fn main() -> eframe::Result {
         std::env::consts::OS
     );
 
+    // Only Windows changes these options after creating them.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_width, settings.window_height])
