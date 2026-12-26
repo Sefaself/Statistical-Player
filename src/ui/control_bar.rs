@@ -186,10 +186,10 @@ const VU_GRADIENT_START_MIX: f32 = 0.45;
 /// Number of color samples in the fixed VU gradient texture.
 const VU_GRADIENT_TEXELS: usize = 256;
 
-const GRADIENT_BASE_DARK: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
 const GRADIENT_NEUTRAL_START: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 const GRADIENT_MID_STOP: f32 = 0.45;
 const MIN_WHITE_CONTRAST: f32 = 4.5;
+const LIGHT_CLIP_TICK: Color32 = Color32::from_rgb(0xff, 0xe0, 0x8a);
 
 fn srgb_channel_to_linear(c: u8) -> f32 {
     let s = c as f32 / 255.0;
@@ -207,9 +207,16 @@ fn relative_luminance(c: Color32) -> f32 {
         + 0.0722 * srgb_channel_to_linear(c.b())
 }
 
+/// WCAG 2.1 contrast ratio between two sRGB colors.
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 /// Contrast ratio between white text (`L = 1.0`) and `c`.
 fn contrast_ratio_with_white(c: Color32) -> f32 {
-    (1.0 + 0.05) / (relative_luminance(c) + 0.05)
+    contrast_ratio(Color32::WHITE, c)
 }
 
 /// Darkens `c` proportionally until white text on it meets >= 4.5:1 contrast.
@@ -237,6 +244,51 @@ fn clamp_for_white_text(c: Color32) -> Color32 {
         (c.g() as f32 * lo).round() as u8,
         (c.b() as f32 * lo).round() as u8,
     )
+}
+
+fn light_bar_contrast_ok(background: Color32, tokens: ThemeTokens) -> bool {
+    [
+        tokens.primary_text,
+        tokens.secondary_text,
+        tokens.accent,
+        tokens.control_bar_rail,
+    ]
+    .into_iter()
+    .all(|fg| contrast_ratio(fg, background) >= MIN_WHITE_CONTRAST)
+}
+
+/// Lightens `c` toward white until all control-bar foreground tokens reach >= 4.5:1.
+fn clamp_for_light_bar_text(c: Color32, tokens: ThemeTokens) -> Color32 {
+    if light_bar_contrast_ok(c, tokens) {
+        return c;
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        if light_bar_contrast_ok(mix_color(c, Color32::WHITE, mid), tokens) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let candidate = mix_color(c, Color32::WHITE, hi);
+    if light_bar_contrast_ok(candidate, tokens) {
+        candidate
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Resolves the raw cover tint (or neutral fallback) into the gradient start color.
+fn control_bar_tint(raw_tint: Color32, tokens: ThemeTokens) -> Color32 {
+    if tokens.dark_mode {
+        raw_tint
+    } else if raw_tint == GRADIENT_NEUTRAL_START {
+        tokens.control_bar_neutral
+    } else {
+        clamp_for_light_bar_text(raw_tint, tokens)
+    }
 }
 
 fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
@@ -351,10 +403,10 @@ fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
 }
 
 /// Builds a 256x1 horizontal gradient image: `tint` at 0%, 45/55 mix with
-/// `#262626` at 45%, and `#262626` at 100%.
-fn control_bar_gradient_image(tint: Color32) -> ColorImage {
+/// `base` at 45%, and `base` at 100%.
+fn control_bar_gradient_image(tint: Color32, base: Color32) -> ColorImage {
     const TEXELS: usize = 256;
-    let mid = mix_color(tint, GRADIENT_BASE_DARK, GRADIENT_MID_STOP);
+    let mid = mix_color(tint, base, GRADIENT_MID_STOP);
     let pixels = (0..TEXELS)
         .map(|i| {
             let t = i as f32 / (TEXELS - 1) as f32;
@@ -363,7 +415,7 @@ fn control_bar_gradient_image(tint: Color32) -> ColorImage {
             } else {
                 mix_color(
                     mid,
-                    GRADIENT_BASE_DARK,
+                    base,
                     (t - GRADIENT_MID_STOP) / (1.0 - GRADIENT_MID_STOP),
                 )
             }
@@ -379,14 +431,23 @@ fn draw_control_bar_background(
     painter: &Painter,
     rect: Rect,
     tint: Color32,
+    base: Color32,
     border: Color32,
     radius: u8,
 ) {
     let corner = CornerRadius::same(radius);
     let tex = ctx.load_texture_cached(
         "statistical_player_control_bar_gradient",
-        Id::unique(("control_bar_grad", tint.r(), tint.g(), tint.b())),
-        control_bar_gradient_image(tint),
+        Id::unique((
+            "control_bar_grad",
+            tint.r(),
+            tint.g(),
+            tint.b(),
+            base.r(),
+            base.g(),
+            base.b(),
+        )),
+        control_bar_gradient_image(tint, base),
         TextureOptions::LINEAR,
     );
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -450,6 +511,22 @@ fn draw_gradient_fill(
     painter.add(shape);
 }
 
+/// Returns `(tick_on_rail, tick_on_fill)` colors for the VU peak-hold tick.
+fn vu_tick_colors(tokens: ThemeTokens, clipping: bool) -> (Color32, Color32) {
+    if tokens.dark_mode {
+        let color = if clipping {
+            tokens.accent
+        } else {
+            tokens.primary_text
+        };
+        (color, color)
+    } else if clipping {
+        (LIGHT_CLIP_TICK, tokens.accent)
+    } else {
+        (Color32::WHITE, tokens.primary_text)
+    }
+}
+
 /// Draws the two VU bars (fl over fr) inside `area`, or nothing if too narrow.
 fn draw_vu_meter(
     ui: &Ui,
@@ -471,12 +548,19 @@ fn draw_vu_meter(
     let top_start = area.center().y - block_height * 0.5;
     let painter = ui.painter();
     let clipping = vu_l.is_clipping() || vu_r.is_clipping();
+    let fill_color = tokens.control_bar_fill;
     let gradient = ui.ctx().load_texture_cached(
         "statistical_player_vu_gradient",
-        Id::unique("statistical_player_vu_gradient"),
-        vu_gradient_image(tokens.accent),
+        Id::unique((
+            "statistical_player_vu_gradient",
+            fill_color.r(),
+            fill_color.g(),
+            fill_color.b(),
+        )),
+        vu_gradient_image(fill_color),
         TextureOptions::LINEAR,
     );
+    let (tick_on_rail, tick_on_fill) = vu_tick_colors(tokens, clipping);
 
     for (index, (label, vu)) in [("fl", vu_l), ("fr", vu_r)].into_iter().enumerate() {
         let top = top_start + index as f32 * (VU_BAR_HEIGHT + VU_ROW_GAP);
@@ -491,17 +575,18 @@ fn draw_vu_meter(
         painter.rect_filled(rail, CornerRadius::same(3), rail_bg);
 
         let level = vu.level_fraction();
+        let fill_end = bar_left + bar_width * level;
         if level > 0.0 {
-            draw_gradient_fill(painter, rail, level, &gradient, tokens.accent);
+            draw_gradient_fill(painter, rail, level, &gradient, fill_color);
         }
 
         let hold = vu.peak_hold_fraction();
         if hold > 0.0 {
             let tick_x = (bar_left + bar_width * hold).clamp(bar_left, bar_left + bar_width - 2.0);
-            let tick_color = if clipping {
-                tokens.accent
+            let tick_color = if tick_x < fill_end {
+                tick_on_fill
             } else {
-                tokens.primary_text
+                tick_on_rail
             };
             let tick = Rect::from_min_size(pos2(tick_x, top), Vec2::new(2.0, VU_BAR_HEIGHT));
             painter.rect_filled(tick, CornerRadius::same(1), tick_color);
@@ -548,12 +633,13 @@ pub fn show_control_bar(
     let bar_rect = ui
         .allocate_space(Vec2::new(ui.available_width(), row_height))
         .1;
-    let bar_tint = state.tint_color;
+    let bar_tint = control_bar_tint(state.tint_color, tokens);
     draw_control_bar_background(
         ui.ctx(),
         ui.painter(),
         bar_rect,
         bar_tint,
+        tokens.control_bar_base,
         tokens.border,
         ThemeTokens::OUTER_RADIUS,
     );
@@ -567,11 +653,7 @@ pub fn show_control_bar(
     let right_w = 205.0_f32;
     let icon_size = 18.0_f32;
 
-    let slider_rail_bg = if ui.visuals().dark_mode {
-        Color32::from_rgb(0x3c, 0x3c, 0x3c)
-    } else {
-        Color32::from_rgb(0xd0, 0xd4, 0xdc)
-    };
+    let slider_rail_bg = tokens.control_bar_rail;
 
     // Keep transport buttons horizontally centered unless window is too narrow for center + right
     let max_center_x = (avail_rect.right() - right_w - gap - center_w * 0.5)
@@ -810,6 +892,9 @@ pub fn show_control_bar(
         let mut vol = if state.muted { 0.0 } else { snapshot.volume };
         right_ui.scope(|ui| {
             ui.visuals_mut().widgets.inactive.bg_fill = slider_rail_bg;
+            if !tokens.dark_mode {
+                ui.visuals_mut().selection.bg_fill = tokens.control_bar_fill;
+            }
             ui.spacing_mut().slider_width = 68.0;
             let vol_resp = ui.add(
                 Slider::new(&mut vol, 0.0..=1.0)
@@ -877,9 +962,12 @@ pub fn show_control_bar(
 #[cfg(test)]
 mod tests {
     use super::{
-        VU_GRADIENT_START_MIX, VU_GRADIENT_TEXELS, format_track_line, gradient_uv, mix_color,
+        GRADIENT_NEUTRAL_START, MIN_WHITE_CONTRAST, VU_GRADIENT_START_MIX, VU_GRADIENT_TEXELS,
+        contrast_ratio, control_bar_gradient_image, control_bar_tint, format_track_line,
+        gradient_uv, mix_color, vu_tick_colors,
     };
     use crate::core::TrackItem;
+    use crate::ui::theme::ThemeTokens;
     use egui::Color32;
     use std::path::PathBuf;
 
@@ -953,6 +1041,137 @@ mod tests {
         assert_eq!(
             super::extract_dominant_color(&[]),
             super::GRADIENT_NEUTRAL_START
+        );
+    }
+
+    #[test]
+    fn light_control_bar_gradient_keeps_foregrounds_above_4_5() {
+        let tokens = ThemeTokens::LIGHT;
+        assert!(!tokens.dark_mode);
+        let raw_tints = [
+            GRADIENT_NEUTRAL_START,
+            Color32::from_rgb(0xf5, 0xd0, 0x00),
+            Color32::from_rgb(0xff, 0x00, 0x00),
+            Color32::from_rgb(0x00, 0xff, 0x00),
+            Color32::from_rgb(0x00, 0x00, 0xff),
+            Color32::from_rgb(0x00, 0x00, 0x00),
+            Color32::from_rgb(0xff, 0xff, 0xff),
+            Color32::from_rgb(0x80, 0x80, 0x80),
+        ];
+        for raw in raw_tints {
+            let tint = control_bar_tint(raw, tokens);
+            let gradient = control_bar_gradient_image(tint, tokens.control_bar_base);
+            for pixel in gradient.pixels {
+                for fg in [
+                    tokens.primary_text,
+                    tokens.secondary_text,
+                    tokens.accent,
+                    tokens.control_bar_rail,
+                ] {
+                    let ratio = contrast_ratio(fg, pixel);
+                    assert!(
+                        ratio >= MIN_WHITE_CONTRAST,
+                        "fg {fg:?} on gradient pixel {pixel:?} for raw tint {raw:?} was {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_mode_controls_and_tooltip_meet_contrast() {
+        let tokens = ThemeTokens::LIGHT;
+        assert_eq!(tokens.control_bar_base, Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(
+            tokens.control_bar_neutral,
+            Color32::from_rgb(0xe9, 0xeb, 0xef)
+        );
+
+        // Text and icon buttons sit on panel (inactive) or raised (hover/active).
+        for bg in [
+            tokens.panel,
+            tokens.raised,
+            tokens.inset,
+            tokens.window_background,
+        ] {
+            for fg in [
+                tokens.primary_text,
+                tokens.secondary_text,
+                tokens.quiet_text,
+                tokens.accent,
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= MIN_WHITE_CONTRAST,
+                    "fg {fg:?} on {bg:?} was {ratio:.2}"
+                );
+            }
+        }
+
+        // VU rail, volume rail and gradient base/neutral backgrounds.
+        for bg in [
+            tokens.control_bar_base,
+            tokens.control_bar_neutral,
+            tokens.panel,
+        ] {
+            assert!(contrast_ratio(tokens.control_bar_rail, bg) >= MIN_WHITE_CONTRAST);
+        }
+        assert!(
+            contrast_ratio(tokens.control_bar_fill, tokens.control_bar_rail) >= MIN_WHITE_CONTRAST
+        );
+
+        // VU peak-hold ticks on both rail and fill, clipping or not.
+        for clipping in [false, true] {
+            let (on_rail, on_fill) = vu_tick_colors(tokens, clipping);
+            let rail_ratio = contrast_ratio(on_rail, tokens.control_bar_rail);
+            assert!(
+                rail_ratio >= MIN_WHITE_CONTRAST,
+                "clipping={clipping} tick on rail was {rail_ratio:.2}"
+            );
+            let fill_ratio = contrast_ratio(on_fill, tokens.control_bar_fill);
+            assert!(
+                fill_ratio >= MIN_WHITE_CONTRAST,
+                "clipping={clipping} tick on fill was {fill_ratio:.2}"
+            );
+        }
+
+        // Seek tooltip and waveform colors.
+        assert!(
+            contrast_ratio(tokens.tooltip_text, tokens.tooltip_background) >= MIN_WHITE_CONTRAST
+        );
+        assert!(contrast_ratio(tokens.waveform_unplayed, tokens.panel) >= MIN_WHITE_CONTRAST);
+        assert!(contrast_ratio(tokens.accent, tokens.panel) >= MIN_WHITE_CONTRAST);
+        assert!(contrast_ratio(tokens.secondary_text, tokens.panel) >= MIN_WHITE_CONTRAST);
+    }
+
+    #[test]
+    fn dark_mode_control_bar_tokens_are_unchanged() {
+        let tokens = ThemeTokens::DARK;
+        assert!(tokens.dark_mode);
+        assert_eq!(tokens.control_bar_base, Color32::from_rgb(0x26, 0x26, 0x26));
+        assert_eq!(
+            tokens.control_bar_neutral, GRADIENT_NEUTRAL_START,
+            "dark neutral start must stay #333333"
+        );
+        assert_eq!(tokens.control_bar_rail, Color32::from_rgb(0x3c, 0x3c, 0x3c));
+        assert_eq!(tokens.control_bar_fill, Color32::from_rgb(0x4f, 0xa3, 0xff));
+        assert_eq!(
+            tokens.tooltip_background,
+            Color32::from_rgb(0x20, 0x20, 0x20)
+        );
+        assert_eq!(tokens.tooltip_text, Color32::from_rgb(0xe8, 0xe8, 0xe8));
+        assert_eq!(
+            tokens.waveform_unplayed,
+            Color32::from_rgb(0x8a, 0x8a, 0x8a)
+        );
+
+        let raw = Color32::from_rgb(0xf5, 0xd0, 0x00);
+        assert_eq!(control_bar_tint(raw, tokens), raw);
+        let gradient = control_bar_gradient_image(raw, tokens.control_bar_base);
+        assert_eq!(gradient.pixels[0], raw);
+        assert_eq!(
+            *gradient.pixels.last().expect("gradient pixel"),
+            Color32::from_rgb(0x26, 0x26, 0x26)
         );
     }
 }

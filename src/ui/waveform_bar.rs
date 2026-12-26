@@ -22,8 +22,6 @@ const BLOCK_CORNER: u8 = ThemeTokens::OUTER_RADIUS;
 const WAVE_PADDING_X: f32 = 8.0;
 const WAVE_PADDING_Y: f32 = 8.0;
 
-const UNPLAYED_COLOR: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x8a);
-const PLAYED_COLOR: Color32 = Color32::from_rgb(0x4f, 0xa3, 0xff);
 const DIM_LINE_COLOR: Color32 = Color32::from_rgba_premultiplied(0x50, 0x50, 0x50, 0x80);
 
 /// How close the player snapshot must be to a seek target before the seekbar
@@ -88,7 +86,7 @@ fn draw_time_tooltip(painter: &Painter, wave_rect: Rect, x: f32, secs: f64, toke
     let galley = painter.layout_no_wrap(
         format_mss(secs),
         FontId::monospace(11.0),
-        tokens.primary_text,
+        tokens.tooltip_text,
     );
     let text_size = galley.size();
     let padding = Vec2::new(6.0, 3.0);
@@ -108,15 +106,11 @@ fn draw_time_tooltip(painter: &Painter, wave_rect: Rect, x: f32, secs: f64, toke
         ),
         text_size + padding * 2.0,
     );
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(4),
-        Color32::from_rgb(0x20, 0x20, 0x20),
-    );
+    painter.rect_filled(rect, CornerRadius::same(4), tokens.tooltip_background);
     painter.galley(
         pos2(rect.left() + padding.x, rect.top() + padding.y),
         galley,
-        tokens.primary_text,
+        tokens.tooltip_text,
     );
 }
 
@@ -355,7 +349,7 @@ impl WaveformBarState {
                         texture.id(),
                         wave_rect,
                         uv,
-                        UNPLAYED_COLOR,
+                        tokens.waveform_unplayed,
                     );
                 }
                 let played = Rect::from_min_max(wave_rect.min, pos2(played_x, wave_rect.max.y));
@@ -364,18 +358,23 @@ impl WaveformBarState {
                         texture.id(),
                         wave_rect,
                         uv,
-                        PLAYED_COLOR,
+                        tokens.accent,
                     );
                 }
             }
         } else {
             let center_y = wave_rect.center().y;
+            let line_color = if tokens.dark_mode {
+                DIM_LINE_COLOR
+            } else {
+                tokens.secondary_text
+            };
             painter.line_segment(
                 [
                     pos2(wave_rect.left(), center_y),
                     pos2(wave_rect.right(), center_y),
                 ],
-                Stroke::new(1.5, DIM_LINE_COLOR),
+                Stroke::new(1.5, line_color),
             );
         }
 
@@ -409,7 +408,11 @@ impl WaveformBarState {
 
         if let Some((x, secs)) = preview_line {
             let line_color = if self.seek_dragging {
-                Color32::WHITE
+                if tokens.dark_mode {
+                    Color32::WHITE
+                } else {
+                    tokens.accent
+                }
             } else {
                 tokens.secondary_text
             };

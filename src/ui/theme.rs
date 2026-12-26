@@ -9,6 +9,7 @@ use egui::{Color32, Stroke, Theme, ThemePreference, Visuals};
 /// `docs/ROADMAP.md` section 10 (light).
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
+    pub dark_mode: bool,
     pub window_background: Color32,
     pub panel: Color32,
     pub inset: Color32,
@@ -19,6 +20,12 @@ pub struct ThemeTokens {
     pub quiet_text: Color32,
     pub accent: Color32,
     pub waveform_unplayed: Color32,
+    pub control_bar_base: Color32,
+    pub control_bar_neutral: Color32,
+    pub control_bar_rail: Color32,
+    pub control_bar_fill: Color32,
+    pub tooltip_background: Color32,
+    pub tooltip_text: Color32,
 }
 
 impl ThemeTokens {
@@ -31,6 +38,7 @@ impl ThemeTokens {
 
     /// Dark mode color palette (UI-DESIGN.md section 4).
     pub const DARK: Self = Self {
+        dark_mode: true,
         window_background: Color32::from_rgb(0x12, 0x12, 0x12),
         panel: Color32::from_rgb(0x1f, 0x1f, 0x1f),
         inset: Color32::from_rgb(0x18, 0x18, 0x18),
@@ -41,10 +49,17 @@ impl ThemeTokens {
         quiet_text: Color32::from_rgb(0x8a, 0x8a, 0x8a),
         accent: Color32::from_rgb(0x4f, 0xa3, 0xff),
         waveform_unplayed: Color32::from_rgb(0x8a, 0x8a, 0x8a),
+        control_bar_base: Color32::from_rgb(0x26, 0x26, 0x26),
+        control_bar_neutral: Color32::from_rgb(0x33, 0x33, 0x33),
+        control_bar_rail: Color32::from_rgb(0x3c, 0x3c, 0x3c),
+        control_bar_fill: Color32::from_rgb(0x4f, 0xa3, 0xff),
+        tooltip_background: Color32::from_rgb(0x20, 0x20, 0x20),
+        tooltip_text: Color32::from_rgb(0xe8, 0xe8, 0xe8),
     };
 
-    /// Light mode color palette (kept from existing ROADMAP.md tokens).
+    /// Light mode color palette, darkened where needed to keep >= 4.5:1 contrast.
     pub const LIGHT: Self = Self {
+        dark_mode: false,
         window_background: Color32::from_rgb(0xf4, 0xf5, 0xf7),
         panel: Color32::from_rgb(0xff, 0xff, 0xff),
         inset: Color32::from_rgb(0xee, 0xf0, 0xf3),
@@ -52,9 +67,15 @@ impl ThemeTokens {
         raised: Color32::from_rgb(0xe9, 0xeb, 0xef),
         primary_text: Color32::from_rgb(0x1b, 0x1d, 0x21),
         secondary_text: Color32::from_rgb(0x5b, 0x62, 0x70),
-        quiet_text: Color32::from_rgb(0x6e, 0x75, 0x82),
-        accent: Color32::from_rgb(0x1a, 0x73, 0xe8),
-        waveform_unplayed: Color32::from_rgb(0x9a, 0xa0, 0xaa),
+        quiet_text: Color32::from_rgb(0x5f, 0x66, 0x73),
+        accent: Color32::from_rgb(0x14, 0x56, 0xb0),
+        waveform_unplayed: Color32::from_rgb(0x66, 0x70, 0x80),
+        control_bar_base: Color32::from_rgb(0xff, 0xff, 0xff),
+        control_bar_neutral: Color32::from_rgb(0xe9, 0xeb, 0xef),
+        control_bar_rail: Color32::from_rgb(0x5a, 0x63, 0x73),
+        control_bar_fill: Color32::from_rgb(0xdf, 0xea, 0xff),
+        tooltip_background: Color32::from_rgb(0x1b, 0x1d, 0x21),
+        tooltip_text: Color32::from_rgb(0xff, 0xff, 0xff),
     };
 
     pub fn for_theme(theme: Theme) -> Self {
