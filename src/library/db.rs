@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Current database schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_1: &str = "
 CREATE TABLE roots (
@@ -83,6 +83,10 @@ CREATE TABLE waveforms (
 );
 ";
 
+const MIGRATION_2: &str = "
+ALTER TABLE roots ADD COLUMN configured INTEGER NOT NULL DEFAULT 1;
+";
+
 /// Returns the path to `library.db` inside `base_dir`.
 pub fn db_path(base_dir: &Path) -> PathBuf {
     base_dir.join("library.db")
@@ -144,6 +148,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 1)
             .context("Failed to update user_version to 1")?;
         tx.commit().context("Failed to commit migration 1")?;
+    }
+
+    if current < 2 {
+        let tx = conn
+            .transaction()
+            .context("Failed to start migration 2 transaction")?;
+        tx.execute_batch(MIGRATION_2)
+            .context("Failed to apply migration 2 schema")?;
+        tx.pragma_update(None, "user_version", 2)
+            .context("Failed to update user_version to 2")?;
+        tx.commit().context("Failed to commit migration 2")?;
     }
 
     Ok(())
@@ -248,6 +263,30 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM roots", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_with_configured_default() {
+        let dir = TestDir::new("migrate_v2");
+        let path = db_path(&dir.path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATION_1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute("INSERT INTO roots (path) VALUES ('/music')", [])
+                .unwrap();
+        }
+
+        let conn = open_db(&dir.path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+        let configured: i64 = conn
+            .query_row(
+                "SELECT configured FROM roots WHERE path = '/music'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(configured, 1);
     }
 
     #[test]

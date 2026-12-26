@@ -403,32 +403,30 @@ impl StatisticalPlayerApp {
                     wake();
                 }
 
-                if !roots.is_empty() {
-                    let tx_prog = tx.clone();
-                    let wake_prog = wake.clone();
-                    if let Err(e) = sync_library(&mut conn, &roots, |p| {
-                        let _ = tx_prog.send(LibraryScanEvent::Progress(p));
-                        wake_prog();
-                    }) {
-                        let _ = tx.send(LibraryScanEvent::Failed(e.to_string()));
-                        wake();
-                        return;
-                    }
+                let tx_prog = tx.clone();
+                let wake_prog = wake.clone();
+                if let Err(e) = sync_library(&mut conn, &roots, |p| {
+                    let _ = tx_prog.send(LibraryScanEvent::Progress(p));
+                    wake_prog();
+                }) {
+                    let _ = tx.send(LibraryScanEvent::Failed(e.to_string()));
+                    wake();
+                    return;
+                }
 
-                    if let Some(cache_dir) = Settings::cache_dir() {
-                        let missing_ids: Vec<i64> =
-                            match conn.prepare("SELECT id FROM albums WHERE cover_key IS NULL") {
-                                Ok(mut stmt) => stmt
-                                    .query_map([], |row| row.get(0))
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|r| r.ok())
-                                    .collect(),
-                                Err(_) => Vec::new(),
-                            };
-                        if !missing_ids.is_empty() {
-                            let _ = generate_album_thumbnails(&mut conn, &missing_ids, &cache_dir);
-                        }
+                if let Some(cache_dir) = Settings::cache_dir() {
+                    let missing_ids: Vec<i64> =
+                        match conn.prepare("SELECT id FROM albums WHERE cover_key IS NULL") {
+                            Ok(mut stmt) => stmt
+                                .query_map([], |row| row.get(0))
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|r| r.ok())
+                                .collect(),
+                            Err(_) => Vec::new(),
+                        };
+                    if !missing_ids.is_empty() {
+                        let _ = generate_album_thumbnails(&mut conn, &missing_ids, &cache_dir);
                     }
                 }
 

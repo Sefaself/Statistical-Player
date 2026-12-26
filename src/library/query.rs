@@ -46,11 +46,19 @@ fn album_sort_key(title: &str) -> (String, String) {
     (base, exact_nfc)
 }
 
-/// Loads all album rows from `conn`, sorted according to `order`.
+/// Loads visible album rows from `conn`, sorted according to `order`.
+///
+/// Only albums belonging to a configured root and having at least one
+/// non-missing track are returned.
 pub fn load_album_rows(conn: &Connection, order: AlbumOrder) -> rusqlite::Result<Vec<AlbumRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, artist, year, track_count, duration_ms, cover_key
-         FROM albums",
+        "SELECT a.id, a.title, a.artist, a.year, a.track_count, a.duration_ms, a.cover_key
+         FROM albums a
+         JOIN roots r ON r.id = a.root_id
+         WHERE r.configured = 1
+           AND EXISTS (
+               SELECT 1 FROM tracks t WHERE t.album_id = a.id AND t.missing = 0
+           )",
     )?;
 
     let mut rows: Vec<AlbumRow> = stmt
@@ -353,6 +361,22 @@ mod tests {
                 params![root_id, format!("/music/{i}"), title],
             )
             .unwrap();
+            let album_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO tracks (
+                    album_id, album_index, path, file_size, mtime_ms,
+                    title, artist, album_artist, album, track_no, disc_no, year,
+                    duration_ms, codec, sample_rate, bit_depth, channels, bitrate_kbps,
+                    lrc_path, missing, added_at
+                 ) VALUES (
+                    ?1, 0, ?2, 100, 1,
+                    ?3, 'Artist', 'Artist', ?3, 1, 1, 2020,
+                    1000, 'FLAC', 44100, 16, 2, 900,
+                    NULL, 0, 0
+                 )",
+                params![album_id, format!("/music/{i}/01.flac"), title],
+            )
+            .unwrap();
         }
 
         let rows = load_album_rows(&conn, AlbumOrder::Alphabetical).unwrap();
@@ -365,6 +389,75 @@ mod tests {
         // Manual stub currently falls back to Alphabetical.
         let manual_rows = load_album_rows(&conn, AlbumOrder::Manual).unwrap();
         assert_eq!(manual_rows, rows);
+    }
+
+    fn insert_test_album(
+        conn: &Connection,
+        root_id: i64,
+        path: &str,
+        title: &str,
+        track_missing: i64,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO albums (root_id, path, title, artist, year, track_count, duration_ms, added_at)
+             VALUES (?1, ?2, ?3, 'Artist', 2024, 1, 1000, 0)",
+            params![root_id, path, title],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tracks (
+                album_id, album_index, path, file_size, mtime_ms,
+                title, artist, album_artist, album, track_no, disc_no, year,
+                duration_ms, codec, sample_rate, bit_depth, channels, bitrate_kbps,
+                lrc_path, missing, added_at
+             ) VALUES (
+                ?1, 0, ?2, 100, 1,
+                ?3, 'Artist', 'Artist', ?3, 1, 1, 2024,
+                1000, 'FLAC', 44100, 16, 2, 900,
+                NULL, ?4, 0
+             )",
+            params![album_id, format!("{path}/01.flac"), title, track_missing],
+        )
+        .unwrap();
+        album_id
+    }
+
+    #[test]
+    fn album_rows_hide_unconfigured_roots_and_all_missing_albums() {
+        let dir = TestDir::new("album_visibility");
+        let conn = open_db(&dir.path).unwrap();
+
+        conn.execute(
+            "INSERT INTO roots (path, configured) VALUES ('/music', 1)",
+            [],
+        )
+        .unwrap();
+        let configured_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO roots (path, configured) VALUES ('/removed', 0)",
+            [],
+        )
+        .unwrap();
+        let removed_id = conn.last_insert_rowid();
+
+        insert_test_album(&conn, configured_id, "/music/visible", "Visible", 0);
+        insert_test_album(&conn, configured_id, "/music/missing", "All Missing", 1);
+        insert_test_album(&conn, removed_id, "/removed/hidden", "Removed Root", 0);
+
+        let rows = load_album_rows(&conn, AlbumOrder::Alphabetical).unwrap();
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, vec!["Visible"]);
+
+        // Offline configured roots still show their non-missing albums.
+        conn.execute(
+            "UPDATE roots SET online = 0 WHERE id = ?1",
+            params![configured_id],
+        )
+        .unwrap();
+        let rows = load_album_rows(&conn, AlbumOrder::Alphabetical).unwrap();
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, vec!["Visible"]);
     }
 
     #[test]

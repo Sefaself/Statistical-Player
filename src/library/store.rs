@@ -110,14 +110,17 @@ fn normalized_stem(path: &Path) -> Option<String> {
 
 fn upsert_roots(conn: &mut Connection, roots: &[PathBuf]) -> Result<Vec<(i64, PathBuf, bool)>> {
     let tx = conn.transaction().context("Failed to start roots tx")?;
+    // Roots that are no longer configured stay in the DB so their albums, tracks
+    // and stats survive; they are only hidden by the read queries.
+    tx.execute("UPDATE roots SET configured = 0", [])?;
     let mut result = Vec::with_capacity(roots.len());
     for root in roots {
         let online = root.exists();
         let online_int: i64 = i64::from(online);
         let path_str = path_to_string(root);
         let id: i64 = tx.query_row(
-            "INSERT INTO roots (path, online) VALUES (?1, ?2)
-             ON CONFLICT(path) DO UPDATE SET online = excluded.online
+            "INSERT INTO roots (path, online, configured) VALUES (?1, ?2, 1)
+             ON CONFLICT(path) DO UPDATE SET online = excluded.online, configured = 1
              RETURNING id",
             params![path_str, online_int],
             |row| row.get(0),
@@ -742,6 +745,156 @@ mod tests {
         assert_eq!(
             rows,
             vec![(0, 1, 1), (1, 1, 2), (2, 1, 3), (3, 2, 1), (4, 2, 2),]
+        );
+    }
+
+    #[test]
+    fn removing_root_hides_albums_preserves_stats_and_readding_restores() {
+        let db_dir = TestDir::new("remove_root_db");
+        let music_a = TestDir::new("remove_root_a");
+        let music_b = TestDir::new("remove_root_b");
+        let mut conn = open_db(&db_dir.path).unwrap();
+
+        let album_a = music_a.path.join("Album A");
+        let album_b = music_b.path.join("Album B");
+        copy_flac(&album_a.join("01.flac"));
+        write_flac_tags(&album_a.join("01.flac"), "Album A", 1, 1);
+        copy_flac(&album_b.join("01.flac"));
+        write_flac_tags(&album_b.join("01.flac"), "Album B", 1, 1);
+
+        let roots = vec![music_a.path.clone(), music_b.path.clone()];
+        sync_library(&mut conn, &roots, |_| {}).unwrap();
+        assert_eq!(
+            load_album_rows(&conn, AlbumOrder::Alphabetical)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let track_a_id: i64 = conn
+            .query_row(
+                "SELECT id FROM tracks WHERE path = ?1",
+                [path_to_string(&album_a.join("01.flac"))],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO track_stats (track_id, play_count, imported_base) VALUES (?1, 3, 3)",
+            [track_a_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO play_events (track_id, played_at, listened_ms, duration_ms) VALUES (?1, 1700000000000, 120000, 200000)",
+            [track_a_id],
+        )
+        .unwrap();
+
+        // Remove root B: only album A stays visible.
+        sync_library(&mut conn, std::slice::from_ref(&music_a.path), |_| {}).unwrap();
+        let visible = load_album_rows(&conn, AlbumOrder::Alphabetical).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "Album A");
+
+        // Remove the last root: nothing visible, but all rows and stats remain.
+        sync_library(&mut conn, &[], |_| {}).unwrap();
+        assert!(
+            load_album_rows(&conn, AlbumOrder::Alphabetical)
+                .unwrap()
+                .is_empty()
+        );
+        let track_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(track_count, 2);
+        let album_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM albums", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(album_count, 2);
+        let play_count: i64 = conn
+            .query_row(
+                "SELECT play_count FROM track_stats WHERE track_id = ?1",
+                [track_a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(play_count, 3);
+        let event_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM play_events WHERE track_id = ?1",
+                [track_a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1);
+
+        // Re-adding the roots restores the albums with stats intact.
+        sync_library(&mut conn, &roots, |_| {}).unwrap();
+        let visible = load_album_rows(&conn, AlbumOrder::Alphabetical).unwrap();
+        assert_eq!(visible.len(), 2);
+        let play_count: i64 = conn
+            .query_row(
+                "SELECT play_count FROM track_stats WHERE track_id = ?1",
+                [track_a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(play_count, 3);
+    }
+
+    #[test]
+    fn offline_configured_root_keeps_its_albums_visible() {
+        let db_dir = TestDir::new("offline_root_db");
+        let music_dir = TestDir::new("offline_root_music");
+        let mut conn = open_db(&db_dir.path).unwrap();
+
+        let album_dir = music_dir.path.join("Offline Album");
+        copy_flac(&album_dir.join("01.flac"));
+        write_flac_tags(&album_dir.join("01.flac"), "Offline Album", 1, 1);
+
+        let roots = vec![music_dir.path.clone()];
+        sync_library(&mut conn, &roots, |_| {}).unwrap();
+        assert_eq!(
+            load_album_rows(&conn, AlbumOrder::Alphabetical)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Simulate an unplugged drive: root stays configured but offline.
+        fs::remove_dir_all(&music_dir.path).unwrap();
+        sync_library(&mut conn, &roots, |_| {}).unwrap();
+
+        let visible = load_album_rows(&conn, AlbumOrder::Alphabetical).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "Offline Album");
+    }
+
+    #[test]
+    fn album_with_all_tracks_missing_is_hidden() {
+        let db_dir = TestDir::new("all_missing_db");
+        let music_dir = TestDir::new("all_missing_music");
+        let mut conn = open_db(&db_dir.path).unwrap();
+
+        let album_dir = music_dir.path.join("Vanishing Album");
+        let track = album_dir.join("01.flac");
+        copy_flac(&track);
+        write_flac_tags(&track, "Vanishing Album", 1, 1);
+
+        let roots = vec![music_dir.path.clone()];
+        sync_library(&mut conn, &roots, |_| {}).unwrap();
+        assert_eq!(
+            load_album_rows(&conn, AlbumOrder::Alphabetical)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        fs::remove_file(&track).unwrap();
+        sync_library(&mut conn, &roots, |_| {}).unwrap();
+        assert!(
+            load_album_rows(&conn, AlbumOrder::Alphabetical)
+                .unwrap()
+                .is_empty()
         );
     }
 
