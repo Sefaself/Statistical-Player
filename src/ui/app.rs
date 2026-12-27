@@ -365,7 +365,13 @@ impl StatisticalPlayerApp {
 
         let mut follow = self.settings.follow_playing_track;
         if settings_row(ui, tokens, "follow playing track", |ui| {
-            ui.add(egui::Checkbox::without_text(&mut follow)).changed()
+            ui.scope(|ui| {
+                // Ensure the checkbox box has a visible border when not hovered.
+                ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                    egui::Stroke::new(1.0, tokens.border);
+                ui.add(egui::Checkbox::without_text(&mut follow)).changed()
+            })
+            .inner
         }) {
             self.settings.follow_playing_track = follow;
             self.mark_settings_dirty();
