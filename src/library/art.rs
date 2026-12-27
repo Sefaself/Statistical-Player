@@ -100,8 +100,22 @@ fn decode_cover_image(bytes: &[u8]) -> Option<DynamicImage> {
     }
 }
 
-fn rgba_pixels(img: &DynamicImage) -> Vec<[u8; 4]> {
-    img.to_rgba8().pixels().map(|p| p.0).collect()
+/// Returns the RGBA bytes and dimensions of the track's own embedded cover art.
+/// Reuses a cached thumbnail with the same image hash when available, otherwise
+/// decodes the embedded picture in memory and resizes it to `THUMBNAIL_SIZE`.
+/// Returns `None` when the track has no readable embedded cover.
+pub fn load_track_cover_rgba(track_path: &Path, cache_dir: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = extract_embedded_picture(track_path)?;
+    let cover_key = fnv1a_128_hex(&bytes);
+    let cached = cache_dir.join("art").join(format!("{cover_key}.jpg"));
+    if let Ok(img) = image::open(&cached) {
+        let rgba = img.to_rgba8();
+        return Some((rgba.width(), rgba.height(), rgba.into_raw()));
+    }
+    let img = decode_cover_image(&bytes)?;
+    let thumb = img.resize_to_fill(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Lanczos3);
+    let rgba = thumb.to_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
 /// Returns the RGBA pixels of the track's own embedded cover art, square-resized
@@ -109,15 +123,14 @@ fn rgba_pixels(img: &DynamicImage) -> Vec<[u8; 4]> {
 /// available, otherwise decodes the embedded picture in memory. Returns `None`
 /// when the track has no readable embedded cover.
 pub fn load_track_cover_pixels(track_path: &Path, cache_dir: &Path) -> Option<Vec<[u8; 4]>> {
-    let bytes = extract_embedded_picture(track_path)?;
-    let cover_key = fnv1a_128_hex(&bytes);
-    let cached = cache_dir.join("art").join(format!("{cover_key}.jpg"));
-    if let Ok(img) = image::open(&cached) {
-        return Some(rgba_pixels(&img));
-    }
-    let img = decode_cover_image(&bytes)?;
-    let thumb = img.resize_to_fill(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Lanczos3);
-    Some(rgba_pixels(&thumb))
+    let (_w, _h, rgba) = load_track_cover_rgba(track_path, cache_dir)?;
+    Some(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[1], p[2], p[3]])
+            .collect(),
+    )
 }
 
 fn cover_stem_rank(path: &Path) -> Option<u8> {

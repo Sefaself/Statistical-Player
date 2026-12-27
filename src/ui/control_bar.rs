@@ -16,7 +16,7 @@ use egui::{
 use crate::core::{
     PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, Settings, TrackItem,
 };
-use crate::library::art::load_track_cover_pixels;
+use crate::library::art::load_track_cover_rgba;
 use crate::library::db::{default_db_path, open_default_db};
 use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
 use crate::ui::fonts::{GEIST_BOLD_FAMILY, GEIST_LIGHT_FAMILY, PHOSPHOR_FONT_FAMILY};
@@ -376,43 +376,31 @@ fn album_cover_thumb_path(track_path: &std::path::Path) -> Option<PathBuf> {
     Some(cache_dir.join("art").join(format!("{key}.jpg")))
 }
 
-/// Loads the current track's album thumbnail from the library cache, off the UI thread.
-fn load_track_cover_image(track_path: &std::path::Path) -> Option<ColorImage> {
-    let thumb_path = album_cover_thumb_path(track_path)?;
-    let img = image::open(&thumb_path).ok()?;
-    let rgba = img.to_rgba8();
-    Some(ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        rgba.as_raw(),
-    ))
-}
+/// Loads the current track's embedded cover when present, otherwise falls back
+/// to the album cover thumbnail from the library cache. Returns both the
+/// extracted tint color and the thumbnail image from a single read.
+fn load_track_art(track_path: &std::path::Path) -> (Color32, Option<ColorImage>) {
+    let loaded = Settings::cache_dir()
+        .and_then(|cache_dir| load_track_cover_rgba(track_path, &cache_dir))
+        .or_else(|| {
+            let thumb_path = album_cover_thumb_path(track_path)?;
+            let img = image::open(&thumb_path).ok()?;
+            let rgba = img.to_rgba8();
+            Some((rgba.width(), rgba.height(), rgba.into_raw()))
+        });
 
-/// Uses the current track's embedded cover when present, otherwise falls back
-/// to the album cover thumbnail from the library cache.
-fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
-    let Some(cache_dir) = Settings::cache_dir() else {
-        return GRADIENT_NEUTRAL_START;
+    let Some((width, height, rgba)) = loaded else {
+        return (GRADIENT_NEUTRAL_START, None);
     };
-    if let Some(rgba) = load_track_cover_pixels(track_path, &cache_dir) {
-        let pixels: Vec<Color32> = rgba
-            .into_iter()
-            .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
-            .collect();
-        return extract_dominant_color(&pixels);
-    }
-
-    let Some(thumb_path) = album_cover_thumb_path(track_path) else {
-        return GRADIENT_NEUTRAL_START;
-    };
-    let Ok(img) = image::open(&thumb_path) else {
-        return GRADIENT_NEUTRAL_START;
-    };
-    let rgba = img.to_rgba8();
     let pixels: Vec<Color32> = rgba
-        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
         .collect();
-    extract_dominant_color(&pixels)
+    let color = extract_dominant_color(&pixels);
+    let image = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+    (color, Some(image))
 }
 
 /// Starts off-thread tint and cover thumbnail lookups when the playing track
@@ -436,8 +424,8 @@ fn sync_track_art(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &
             let _ = std::thread::Builder::new()
                 .name("control-bar-art".to_string())
                 .spawn(move || {
-                    let color = cached_tint.unwrap_or_else(|| load_track_tint_color(&path));
-                    let cover = load_track_cover_image(&path);
+                    let (loaded_color, cover) = load_track_art(&path);
+                    let color = cached_tint.unwrap_or(loaded_color);
                     let _ = tx.send((path, color, cover));
                     repaint_ctx.request_repaint();
                 });
