@@ -360,8 +360,9 @@ fn sync_tint(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &egui:
     }
 }
 
-/// Picks the dominant color from cover pixels, preferring the most saturated
-/// common color instead of the raw average. Falls back to `#333333`.
+/// Picks the dominant color from cover pixels, preferring common vivid colors
+/// (saturation weighted by brightness) instead of the raw average. Falls back
+/// to `#333333`.
 fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
     // 4-bit-per-channel histogram: 4096 coarse buckets (count, sum_r, sum_g, sum_b).
     let mut buckets: std::collections::HashMap<u16, (u32, u64, u64, u64)> =
@@ -391,8 +392,10 @@ fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
         } else {
             0.0
         };
-        // Weight frequency by saturation so vivid common colors beat muddy grays.
-        let score = count as f32 * (0.25 + saturation * 2.0);
+        let value = max_c / 255.0;
+        // Weight frequency by saturation and brightness so vivid common colors
+        // beat muddy grays while near-black JPEG noise cannot look saturated.
+        let score = count as f32 * (0.25 + saturation * value * 2.0);
         if score > best_score {
             best_score = score;
             best_color = Color32::from_rgb(r, g, b);
@@ -1042,6 +1045,17 @@ mod tests {
             super::extract_dominant_color(&[]),
             super::GRADIENT_NEUTRAL_START
         );
+    }
+
+    #[test]
+    fn extract_dominant_color_ignores_near_black_noise() {
+        let near_black = Color32::from_rgb(0x0b, 0x0a, 0x06);
+        let yellow = Color32::from_rgb(0xe7, 0xb7, 0x02);
+        let mut pixels = vec![near_black; 36_716];
+        pixels.extend(std::iter::repeat_n(yellow, 14_057));
+        let dominant = super::extract_dominant_color(&pixels);
+        assert!(super::contrast_ratio_with_white(dominant) >= 4.5);
+        assert!(dominant.r() > dominant.b() && dominant.g() > dominant.b());
     }
 
     #[test]
