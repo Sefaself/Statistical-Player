@@ -9,7 +9,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Id, Layout, Painter,
-    Rect, RichText, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
     epaint::RectShape, pos2,
 };
 
@@ -136,6 +136,53 @@ fn sync_waveform(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &e
     }
 }
 
+/// Maps a pointer x position to a 0..=1 volume fraction inside the slider rect.
+fn volume_fraction_from_x(rect: Rect, x: f32) -> f32 {
+    let travel = rect.width() - 2.0 * VOLUME_KNOB_RADIUS;
+    if travel <= 0.0 {
+        return 0.0;
+    }
+    ((x - (rect.left() + VOLUME_KNOB_RADIUS)) / travel).clamp(0.0, 1.0)
+}
+
+/// Draws a slim volume slider with a small knob, while keeping the whole
+/// `height × width` area clickable and draggable.
+fn volume_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    width: f32,
+    height: f32,
+    tokens: ThemeTokens,
+    rail_bg: Color32,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let old_value = *value;
+    if let Some(pointer) = response.interact_pointer_pos() {
+        *value = volume_fraction_from_x(rect, pointer.x);
+    }
+    *value = value.clamp(0.0, 1.0);
+
+    let center_y = rect.center().y;
+    let rail = Rect::from_min_max(
+        pos2(rect.left(), center_y - VOLUME_RAIL_HEIGHT * 0.5),
+        pos2(rect.right(), center_y + VOLUME_RAIL_HEIGHT * 0.5),
+    );
+    let knob_x =
+        rect.left() + VOLUME_KNOB_RADIUS + (rect.width() - 2.0 * VOLUME_KNOB_RADIUS) * *value;
+    let painter = ui.painter();
+    painter.rect_filled(rail, CornerRadius::same(2), rail_bg);
+    let filled = Rect::from_min_max(rail.min, pos2(knob_x, rail.max.y));
+    painter.rect_filled(filled, CornerRadius::same(2), tokens.control_bar_fill);
+    painter.circle_filled(
+        pos2(knob_x, center_y),
+        VOLUME_KNOB_RADIUS,
+        tokens.primary_text,
+    );
+
+    (*value - old_value).abs() > 1.0e-4
+}
+
 fn format_time(d: Duration) -> String {
     let total_secs = d.as_secs();
     let mins = total_secs / 60;
@@ -174,6 +221,12 @@ pub fn format_track_line(track: &TrackItem) -> String {
 
 /// Fixed width of the playback time cell so changing digits never shift the layout.
 const TIME_CELL_WIDTH: f32 = 96.0;
+/// Width of the volume slider rail.
+const VOLUME_SLIDER_WIDTH: f32 = 84.0;
+/// Thickness of the slim volume slider rail.
+const VOLUME_RAIL_HEIGHT: f32 = 3.0;
+/// Radius of the small volume slider knob.
+const VOLUME_KNOB_RADIUS: f32 = 4.0;
 /// Minimum horizontal space before the VU meter hides on narrow windows.
 const VU_MIN_WIDTH: f32 = 110.0;
 /// Maximum horizontal space the VU meter takes on wide/fullscreen windows.
@@ -667,7 +720,7 @@ pub fn show_control_bar(
     let button_spacing = 6.0_f32;
     // Eight buttons with seven gaps; buttons stay centered in the window.
     let center_w = 8.0 * control_size.x + 7.0 * button_spacing;
-    let right_w = TIME_CELL_WIDTH + 140.0;
+    let right_w = TIME_CELL_WIDTH + VOLUME_SLIDER_WIDTH + control_size.x + 36.0;
     let icon_size = 18.0_f32;
 
     let slider_rail_bg = tokens.control_bar_rail;
@@ -916,25 +969,20 @@ pub fn show_control_bar(
         );
 
         let mut vol = if state.muted { 0.0 } else { snapshot.volume };
-        right_ui.scope(|ui| {
-            ui.visuals_mut().widgets.inactive.bg_fill = slider_rail_bg;
-            if !tokens.dark_mode {
-                ui.visuals_mut().selection.bg_fill = tokens.control_bar_fill;
+        if volume_slider(
+            &mut right_ui,
+            &mut vol,
+            VOLUME_SLIDER_WIDTH,
+            control_size.y,
+            tokens,
+            slider_rail_bg,
+        ) {
+            state.muted = vol <= 0.0001;
+            if !state.muted {
+                state.pre_mute_volume = vol;
             }
-            ui.spacing_mut().slider_width = 68.0;
-            let vol_resp = ui.add(
-                Slider::new(&mut vol, 0.0..=1.0)
-                    .show_value(false)
-                    .trailing_fill(true),
-            );
-            if vol_resp.changed() {
-                state.muted = vol <= 0.0001;
-                if !state.muted {
-                    state.pre_mute_volume = vol;
-                }
-                let _ = player.send(PlayerCommand::SetVolume(vol));
-            }
-        });
+            let _ = player.send(PlayerCommand::SetVolume(vol));
+        }
 
         let (mute_icon, mute_color, mute_tip) = if state.muted || snapshot.volume <= 0.0001 {
             (icons::VOLUME_MUTED, tokens.secondary_text, "unmute")
@@ -988,14 +1036,27 @@ pub fn show_control_bar(
 #[cfg(test)]
 mod tests {
     use super::{
-        GRADIENT_NEUTRAL_START, MIN_WHITE_CONTRAST, VU_GRADIENT_START_MIX, VU_GRADIENT_TEXELS,
-        contrast_ratio, control_bar_gradient_image, control_bar_tint, format_track_line,
-        gradient_uv, mix_color, vu_tick_colors,
+        GRADIENT_NEUTRAL_START, MIN_WHITE_CONTRAST, VOLUME_KNOB_RADIUS, VOLUME_SLIDER_WIDTH,
+        VU_GRADIENT_START_MIX, VU_GRADIENT_TEXELS, contrast_ratio, control_bar_gradient_image,
+        control_bar_tint, format_track_line, gradient_uv, mix_color, volume_fraction_from_x,
+        vu_tick_colors,
     };
     use crate::core::TrackItem;
     use crate::ui::theme::ThemeTokens;
-    use egui::Color32;
+    use egui::{Color32, Rect, pos2};
     use std::path::PathBuf;
+
+    #[test]
+    fn volume_slider_maps_pointer_along_knob_travel() {
+        let rect = Rect::from_min_max(pos2(10.0, 0.0), pos2(10.0 + VOLUME_SLIDER_WIDTH, 35.0));
+        let left = 10.0 + VOLUME_KNOB_RADIUS;
+        let right = 10.0 + VOLUME_SLIDER_WIDTH - VOLUME_KNOB_RADIUS;
+        assert!(volume_fraction_from_x(rect, left).abs() < 1.0e-6);
+        assert!((volume_fraction_from_x(rect, right) - 1.0).abs() < 1.0e-6);
+        assert!((volume_fraction_from_x(rect, rect.center().x) - 0.5).abs() < 1.0e-6);
+        assert_eq!(volume_fraction_from_x(rect, -100.0), 0.0);
+        assert_eq!(volume_fraction_from_x(rect, 1000.0), 1.0);
+    }
 
     #[test]
     fn gradient_stays_fixed_to_full_bar_width() {
