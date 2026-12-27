@@ -101,7 +101,7 @@ pub fn show_queue_table(
         .column(Column::remainder().at_least(48.0).clip(true)) // Title
         .column(Column::remainder().at_least(48.0).clip(true)) // Artist
         .column(Column::exact(42.0)) // Year
-        .column(Column::exact(54.0).resizable(false)); // Length
+        .column(Column::exact(54.0)); // Length
     if width_changed {
         // Recompute columns from the new width instead of keeping stale widths
         // from before the window was resized.
