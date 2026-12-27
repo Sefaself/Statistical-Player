@@ -404,9 +404,10 @@ fn extract_dominant_color(pixels: &[Color32]) -> Color32 {
             0.0
         };
         let value = max_c / 255.0;
-        // Weight frequency by saturation and brightness so vivid common colors
-        // beat muddy grays while near-black JPEG noise cannot look saturated.
-        let score = count as f32 * (0.25 + saturation * value * 2.0);
+        // Weight frequency by brightness and saturation so large near-black
+        // backgrounds cannot win just by count, while vivid common colors
+        // still beat muddy grays of the same frequency.
+        let score = count as f32 * value * (0.25 + saturation * 2.0);
         if score > best_score {
             best_score = score;
             best_color = Color32::from_rgb(r, g, b);
@@ -1067,6 +1068,22 @@ mod tests {
         let dominant = super::extract_dominant_color(&pixels);
         assert!(super::contrast_ratio_with_white(dominant) >= 4.5);
         assert!(dominant.r() > dominant.b() && dominant.g() > dominant.b());
+    }
+
+    #[test]
+    fn extract_dominant_color_picks_green_over_dark_background() {
+        let near_black = Color32::from_rgb(0x01, 0x05, 0x05);
+        let dark_teal = Color32::from_rgb(0x02, 0x18, 0x13);
+        let dark_green = Color32::from_rgb(0x06, 0x25, 0x19);
+        let green = Color32::from_rgb(0x47, 0x96, 0x67);
+        let mut pixels = vec![near_black; 32_758];
+        pixels.extend(std::iter::repeat_n(dark_teal, 13_099));
+        pixels.extend(std::iter::repeat_n(dark_green, 11_674));
+        pixels.extend(std::iter::repeat_n(green, 7_072));
+        let dominant = super::extract_dominant_color(&pixels);
+        assert!(super::contrast_ratio_with_white(dominant) >= 4.5);
+        assert!(dominant.g() > dominant.r() && dominant.g() > dominant.b());
+        assert!(dominant.g() >= 100);
     }
 
     #[test]
