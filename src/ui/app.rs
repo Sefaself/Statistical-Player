@@ -22,6 +22,7 @@ use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
+use crate::ui::fonts::GEIST_BOLD_FAMILY;
 use crate::ui::frame_clock::FrameClock;
 use crate::ui::queue_table::{QueueTableState, show_queue_table};
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming, system_theme_for};
@@ -33,6 +34,52 @@ enum FolderPickMode {
 }
 
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const SETTINGS_WINDOW_SIZE: [f32; 2] = [440.0, 460.0];
+const SETTINGS_FOLDER_LIST_MAX_HEIGHT: f32 = 140.0;
+
+fn settings_viewport_builder() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("settings")
+        .with_inner_size(SETTINGS_WINDOW_SIZE)
+        .with_min_inner_size(SETTINGS_WINDOW_SIZE)
+        .with_max_inner_size(SETTINGS_WINDOW_SIZE)
+        .with_resizable(false)
+        .with_maximized(false)
+        .with_fullscreen(false)
+        .with_maximize_button(false)
+}
+
+fn settings_section_title(ui: &mut egui::Ui, tokens: ThemeTokens, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .family(egui::FontFamily::Name(GEIST_BOLD_FAMILY.into()))
+            .size(18.0)
+            .color(tokens.primary_text),
+    );
+}
+
+/// Draws a settings row with its label on the left and control on the right,
+/// vertically centered. The label truncates when the control needs the space.
+fn settings_row<R>(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    label: &str,
+    add_control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let result = add_control(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(label).color(tokens.primary_text)).truncate(),
+                );
+            });
+            result
+        })
+        .inner
+    })
+    .inner
+}
 
 enum LibraryScanEvent {
     InitialAlbums(Vec<AlbumRow>),
@@ -161,16 +208,36 @@ impl StatisticalPlayerApp {
             self.settings_title_theme_resend = false;
             return;
         }
-        let builder = egui::ViewportBuilder::default()
-            .with_title("settings")
-            .with_inner_size([440.0, 460.0])
-            .with_min_inner_size([360.0, 320.0]);
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("settings"),
-            builder,
+            settings_viewport_builder(),
             |ui, _class| {
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     self.settings_open = false;
+                }
+                // The settings window is fixed size. Windows can still maximize
+                // or snap it through OS shortcuts, so undo that if it happens.
+                let (fullscreen, maximized, inner_size) = ui.ctx().input(|i| {
+                    let viewport = i.viewport();
+                    (
+                        viewport.fullscreen == Some(true),
+                        viewport.maximized == Some(true),
+                        viewport.inner_rect.map(|rect| rect.size()),
+                    )
+                });
+                if fullscreen {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                if maximized {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                } else if let Some(size) = inner_size {
+                    let fixed = egui::vec2(SETTINGS_WINDOW_SIZE[0], SETTINGS_WINDOW_SIZE[1]);
+                    if (size.x - fixed.x).abs() > 1.0 || (size.y - fixed.y).abs() > 1.0 {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::InnerSize(fixed));
+                    }
                 }
                 // On Windows the native title bar can miss the first theme update
                 // because DWM applies it asynchronously. Apply it once, then
@@ -200,12 +267,7 @@ impl StatisticalPlayerApp {
     }
 
     fn settings_window_contents(&mut self, ui: &mut egui::Ui, tokens: ThemeTokens) {
-        ui.label(
-            RichText::new("library")
-                .size(15.0)
-                .strong()
-                .color(tokens.primary_text),
-        );
+        settings_section_title(ui, tokens, "library");
         if self.settings.library_roots.is_empty() {
             ui.label(
                 RichText::new("no library folders added")
@@ -214,19 +276,20 @@ impl StatisticalPlayerApp {
             );
         } else {
             let mut remove_root = None;
+            let library_busy = self.is_scanning_library;
             egui::ScrollArea::vertical()
-                .max_height(140.0)
+                .auto_shrink([false, true])
+                .max_height(SETTINGS_FOLDER_LIST_MAX_HEIGHT)
                 .show(ui, |ui| {
                     for (index, root) in self.settings.library_roots.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(root.display().to_string());
-                            if ui
-                                .add_enabled(!self.is_scanning_library, egui::Button::new("remove"))
+                        let path = root.display().to_string();
+                        let clicked = settings_row(ui, tokens, &path, |ui| {
+                            ui.add_enabled(!library_busy, egui::Button::new("remove"))
                                 .clicked()
-                            {
-                                remove_root = Some(index);
-                            }
                         });
+                        if clicked {
+                            remove_root = Some(index);
+                        }
                     }
                 });
             if let Some(index) = remove_root {
@@ -263,19 +326,13 @@ impl StatisticalPlayerApp {
         }
 
         ui.separator();
-        ui.label(
-            RichText::new("playback")
-                .size(15.0)
-                .strong()
-                .color(tokens.primary_text),
-        );
-        if ui
-            .checkbox(
-                &mut self.settings.follow_playing_track,
-                "follow playing track",
-            )
-            .changed()
-        {
+        settings_section_title(ui, tokens, "playback");
+
+        let mut follow = self.settings.follow_playing_track;
+        if settings_row(ui, tokens, "follow playing track", |ui| {
+            ui.add(egui::Checkbox::without_text(&mut follow)).changed()
+        }) {
+            self.settings.follow_playing_track = follow;
             self.mark_settings_dirty();
         }
 
@@ -285,8 +342,7 @@ impl StatisticalPlayerApp {
             self.mark_settings_dirty();
         }
         let mut target_fps = self.settings.target_fps;
-        ui.horizontal(|ui| {
-            ui.label("target fps");
+        settings_row(ui, tokens, "target fps", |ui| {
             egui::ComboBox::from_id_salt("settings_target_fps")
                 .selected_text(format!("{target_fps} fps"))
                 .show_ui(ui, |ui| {
@@ -301,18 +357,15 @@ impl StatisticalPlayerApp {
         }
 
         ui.separator();
-        ui.label(
-            RichText::new("appearance")
-                .size(15.0)
-                .strong()
-                .color(tokens.primary_text),
-        );
+        settings_section_title(ui, tokens, "appearance");
+
         let mut theme = self.settings.theme;
-        ui.horizontal(|ui| {
-            ui.label("theme");
-            ui.selectable_value(&mut theme, ThemeSetting::System, "system");
-            ui.selectable_value(&mut theme, ThemeSetting::Dark, "dark");
+        settings_row(ui, tokens, "theme", |ui| {
+            // Right-to-left layout, so add options in reverse to display
+            // them as system, dark, light from left to right.
             ui.selectable_value(&mut theme, ThemeSetting::Light, "light");
+            ui.selectable_value(&mut theme, ThemeSetting::Dark, "dark");
+            ui.selectable_value(&mut theme, ThemeSetting::System, "system");
         });
         if theme != self.settings.theme {
             self.settings.theme = theme;
@@ -942,5 +995,23 @@ impl eframe::App for StatisticalPlayerApp {
             queue_scroll_offset: self.queue_table.scroll_offset(),
         });
         let _ = self.settings.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_window_is_fixed_size_without_resize_or_maximize() {
+        let builder = settings_viewport_builder();
+        let size = Some(egui::vec2(SETTINGS_WINDOW_SIZE[0], SETTINGS_WINDOW_SIZE[1]));
+        assert_eq!(builder.inner_size, size);
+        assert_eq!(builder.min_inner_size, size);
+        assert_eq!(builder.max_inner_size, size);
+        assert_eq!(builder.resizable, Some(false));
+        assert_eq!(builder.maximized, Some(false));
+        assert_eq!(builder.fullscreen, Some(false));
+        assert_eq!(builder.maximize_button, Some(false));
     }
 }
