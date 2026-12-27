@@ -31,6 +31,9 @@ pub struct Settings {
     /// Whether the main window was maximized (or fullscreen) when last closed.
     #[serde(default)]
     pub window_maximized: bool,
+    /// Fraction of the central area width given to the left queue column (0.0..=1.0).
+    #[serde(default = "default_queue_width_fraction")]
+    pub queue_width_fraction: f32,
     /// Whether closing the main window leaves playback running in the background.
     pub keep_playing_in_background: bool,
     /// Target frame rate for live visualizers (15, 30, or 60).
@@ -58,6 +61,7 @@ impl Default for Settings {
             window_width: 1360.0,
             window_height: 720.0,
             window_maximized: false,
+            queue_width_fraction: default_queue_width_fraction(),
             keep_playing_in_background: true,
             visualizer_fps: 30,
             target_fps: default_target_fps(),
@@ -75,6 +79,10 @@ fn default_follow_playing_track() -> bool {
 
 fn default_target_fps() -> u32 {
     60
+}
+
+fn default_queue_width_fraction() -> f32 {
+    0.40
 }
 
 /// Selectable playback UI frame-rate targets.
@@ -211,6 +219,8 @@ mod tests {
         assert_eq!(decoded.visualizer_fps, 30);
         assert_eq!(decoded.target_fps, 60);
         assert!(decoded.follow_playing_track);
+        assert!(!decoded.window_maximized);
+        assert!((decoded.queue_width_fraction - 0.40).abs() < 1.0e-5);
     }
 
     #[test]

@@ -956,9 +956,47 @@ impl eframe::App for StatisticalPlayerApp {
             .show(ui, |ui| {
                 let total_rect = ui.available_rect_before_wrap();
                 let total_size = total_rect.size();
-                let left_w = ((total_size.x - ThemeTokens::GUTTER) * 0.40)
-                    .clamp(320.0, (total_size.x - ThemeTokens::GUTTER).max(320.0));
-                let right_w = (total_size.x - left_w - ThemeTokens::GUTTER).max(0.0);
+                const MIN_LEFT_WIDTH: f32 = 320.0;
+                const MIN_RIGHT_WIDTH: f32 = 360.0;
+                let usable_w = (total_size.x - ThemeTokens::GUTTER).max(0.0);
+                let max_left_w = (usable_w - MIN_RIGHT_WIDTH).max(MIN_LEFT_WIDTH);
+                let mut left_w =
+                    (usable_w * self.settings.queue_width_fraction).clamp(MIN_LEFT_WIDTH, max_left_w);
+
+                // Draggable splitter in the gutter between the queue panel and the right column.
+                let splitter_rect = egui::Rect::from_min_size(
+                    egui::pos2(total_rect.left() + left_w, total_rect.top()),
+                    egui::vec2(ThemeTokens::GUTTER, total_size.y),
+                );
+                let splitter_resp = ui.interact(
+                    splitter_rect,
+                    ui.scope_id().with("queue_right_splitter"),
+                    egui::Sense::drag(),
+                );
+                if splitter_resp.hovered() || splitter_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    let grip_color = if splitter_resp.dragged() {
+                        tokens.accent
+                    } else {
+                        tokens.border
+                    };
+                    let grip_x = splitter_rect.center().x;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(grip_x, splitter_rect.top() + 12.0),
+                            egui::pos2(grip_x, splitter_rect.bottom() - 12.0),
+                        ],
+                        egui::Stroke::new(2.0, grip_color),
+                    );
+                }
+                if splitter_resp.dragged() && usable_w > 0.0 {
+                    left_w = (left_w + splitter_resp.drag_delta().x)
+                        .clamp(MIN_LEFT_WIDTH, max_left_w);
+                    self.settings.queue_width_fraction = left_w / usable_w;
+                    self.mark_settings_dirty();
+                }
+
+                let right_w = (usable_w - left_w).max(0.0);
                 let left_rect =
                     egui::Rect::from_min_size(total_rect.min, egui::vec2(left_w, total_size.y));
                 let right_rect = egui::Rect::from_min_size(
