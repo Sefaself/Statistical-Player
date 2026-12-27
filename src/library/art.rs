@@ -75,6 +75,51 @@ fn extract_embedded_picture(track_path: &Path) -> Option<Vec<u8>> {
     Some(pic.data().to_vec())
 }
 
+/// Decodes an image with the cover-art size and allocation limits.
+fn decode_cover_image(bytes: &[u8]) -> Option<DynamicImage> {
+    let mut reader = match ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("Could not guess cover image format: {e}");
+            return None;
+        }
+    };
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    match reader.decode() {
+        Ok(img) => Some(img),
+        Err(e) => {
+            warn!("Skipping corrupt or oversized cover image: {e}");
+            None
+        }
+    }
+}
+
+fn rgba_pixels(img: &DynamicImage) -> Vec<[u8; 4]> {
+    img.to_rgba8().pixels().map(|p| p.0).collect()
+}
+
+/// Returns the RGBA pixels of the track's own embedded cover art, square-resized
+/// for tint extraction. Reuses a cached thumbnail with the same image hash when
+/// available, otherwise decodes the embedded picture in memory. Returns `None`
+/// when the track has no readable embedded cover.
+pub fn load_track_cover_pixels(track_path: &Path, cache_dir: &Path) -> Option<Vec<[u8; 4]>> {
+    let bytes = extract_embedded_picture(track_path)?;
+    let cover_key = fnv1a_128_hex(&bytes);
+    let cached = cache_dir.join("art").join(format!("{cover_key}.jpg"));
+    if let Ok(img) = image::open(&cached) {
+        return Some(rgba_pixels(&img));
+    }
+    let img = decode_cover_image(&bytes)?;
+    let thumb = img.resize_to_fill(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Lanczos3);
+    Some(rgba_pixels(&thumb))
+}
+
 fn cover_stem_rank(path: &Path) -> Option<u8> {
     let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -146,26 +191,8 @@ pub fn make_thumbnail(source: &CoverSource, cache_dir: &Path) -> Result<Option<S
         return Ok(Some(cover_key));
     }
 
-    let mut reader = match ImageReader::new(Cursor::new(&bytes)).with_guessed_format() {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Could not guess cover image format: {e}");
-            return Ok(None);
-        }
-    };
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    reader.limits(limits);
-
-    let img = match reader.decode() {
-        Ok(i) => i,
-        Err(e) => {
-            warn!("Skipping corrupt or oversized cover image: {e}");
-            return Ok(None);
-        }
+    let Some(img) = decode_cover_image(&bytes) else {
+        return Ok(None);
     };
 
     let thumb = img.resize_to_fill(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Lanczos3);
@@ -434,6 +461,36 @@ mod tests {
 
         let source = choose_cover(&album_dir, Some(&flac_path), &[folder_jpg]);
         assert_eq!(source, CoverSource::Embedded(embedded_bytes));
+    }
+
+    #[test]
+    fn track_cover_pixels_use_current_tracks_embedded_picture() {
+        let dir = TestDir::new("track_cover_pixels");
+        let cache_dir = dir.path.join("cache");
+        let embedded_png = dir.path.join("embedded.png");
+        write_png(&embedded_png, 300, 300, [230, 30, 20]);
+        let embedded_bytes = fs::read(&embedded_png).unwrap();
+
+        let flac_path = dir.path.join("01.flac");
+        fs::copy("tests/fixtures/flac_16bit.flac", &flac_path).unwrap();
+        let mut tagged = Probe::open(&flac_path).unwrap().read().unwrap();
+        if tagged.primary_tag().is_none() {
+            tagged.insert_tag(Tag::new(TagType::VorbisComments));
+        }
+        let pic = Picture::from_reader(&mut Cursor::new(&embedded_bytes)).unwrap();
+        tagged.primary_tag_mut().unwrap().push_picture(pic);
+        tagged
+            .save_to_path(&flac_path, WriteOptions::default())
+            .unwrap();
+
+        let pixels =
+            load_track_cover_pixels(&flac_path, &cache_dir).expect("embedded cover pixels");
+        assert_eq!(pixels.len(), (THUMBNAIL_SIZE * THUMBNAIL_SIZE) as usize);
+        assert!(pixels.iter().all(|p| p[0] > 200 && p[1] < 60 && p[2] < 60));
+
+        let plain_path = dir.path.join("02.flac");
+        fs::copy("tests/fixtures/flac_16bit.flac", &plain_path).unwrap();
+        assert!(load_track_cover_pixels(&plain_path, &cache_dir).is_none());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use egui::{
 use crate::core::{
     PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot, RepeatMode, Settings, TrackItem,
 };
+use crate::library::art::load_track_cover_pixels;
 use crate::library::db::{default_db_path, open_default_db};
 use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
 use crate::ui::fonts::{GEIST_BOLD_FAMILY, GEIST_LIGHT_FAMILY};
@@ -291,10 +292,20 @@ fn control_bar_tint(raw_tint: Color32, tokens: ThemeTokens) -> Color32 {
     }
 }
 
+/// Uses the current track's embedded cover when present, otherwise falls back
+/// to the album cover thumbnail from the library cache.
 fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
     let Some(cache_dir) = Settings::cache_dir() else {
         return GRADIENT_NEUTRAL_START;
     };
+    if let Some(rgba) = load_track_cover_pixels(track_path, &cache_dir) {
+        let pixels: Vec<Color32> = rgba
+            .into_iter()
+            .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+            .collect();
+        return extract_dominant_color(&pixels);
+    }
+
     let Ok(conn) = open_default_db() else {
         return GRADIENT_NEUTRAL_START;
     };
