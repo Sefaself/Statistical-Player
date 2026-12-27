@@ -4,6 +4,8 @@ A fast, (yet-to-be) good-looking, cross-platform desktop music player written in
 
 > **Status: early beta.** See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each version.
 
+<img width="2322" height="1502" alt="0 4 0 mac" src="https://github.com/user-attachments/assets/22d7b05e-3265-40f1-82b7-f212388de0a0" />
+
 ## Goals
 
 - One fixed layout: queue on the left, coverflow-like interface on top, tabbed visualizers in the center, control bar with waveform seekbar at the bottom.
