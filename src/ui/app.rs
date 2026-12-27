@@ -67,14 +67,21 @@ fn theme_option_button(
     text: &str,
 ) -> egui::Response {
     let (fill, stroke) = theme_option_colors(tokens, selected);
-    ui.add(
-        egui::Button::new(RichText::new(text).color(tokens.primary_text))
-            .selected(selected)
-            .frame(true)
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0, stroke))
-            .corner_radius(egui::CornerRadius::same(ThemeTokens::INNER_RADIUS)),
-    )
+    ui.scope(|ui| {
+        // Prevent egui's default hover/active expansion from resizing the button.
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.hovered.expansion = 0.0;
+        widgets.active.expansion = 0.0;
+        ui.add(
+            egui::Button::new(RichText::new(text).color(tokens.primary_text))
+                .selected(selected)
+                .frame(true)
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0, stroke))
+                .corner_radius(egui::CornerRadius::same(ThemeTokens::INNER_RADIUS)),
+        )
+    })
+    .inner
 }
 
 fn settings_section_title(ui: &mut egui::Ui, tokens: ThemeTokens, text: &str) {
