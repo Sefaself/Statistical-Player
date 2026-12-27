@@ -24,6 +24,7 @@ use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
 use crate::ui::fonts::GEIST_BOLD_FAMILY;
 use crate::ui::frame_clock::FrameClock;
+use crate::ui::icons;
 use crate::ui::queue_table::{QueueTableState, show_queue_table};
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming, system_theme_for};
 
@@ -776,14 +777,22 @@ impl eframe::App for StatisticalPlayerApp {
                         .corner_radius(egui::CornerRadius::same(22))
                         .inner_margin(egui::Margin::symmetric(14, 6))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("search nothing (WIP)")
-                                    .family(egui::FontFamily::Name(
-                                        crate::ui::fonts::GEIST_THIN_ITALIC_FAMILY.into(),
-                                    ))
-                                    .size(15.0)
-                                    .color(tokens.quiet_text),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(icons::icon_text(
+                                    icons::MAGNIFYING_GLASS,
+                                    14.0,
+                                    tokens.quiet_text,
+                                ));
+                                ui.label(
+                                    RichText::new("search nothing (WIP)")
+                                        .family(egui::FontFamily::Name(
+                                            crate::ui::fonts::GEIST_THIN_ITALIC_FAMILY.into(),
+                                        ))
+                                        .size(15.0)
+                                        .color(tokens.quiet_text),
+                                );
+                            });
                         });
                 });
             });
