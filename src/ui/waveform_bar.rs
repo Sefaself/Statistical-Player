@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Color32, ColorImage, CornerRadius, FontId, Painter, Rect, Sense, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, Vec2, pos2,
+    Color32, ColorImage, CornerRadius, FontFamily, FontId, Painter, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2,
 };
 
 use crate::audio::waveform::rebucket;
 use crate::core::{PlaybackState, PlayerCommand, PlayerHandle, PlayerSnapshot};
+use crate::ui::fonts::GEIST_LIGHT_FAMILY;
 use crate::ui::theme::ThemeTokens;
 
 const BLOCK_HEIGHT: f32 = 84.0;
@@ -83,14 +84,21 @@ fn format_mss(secs: f64) -> String {
 }
 
 fn draw_time_tooltip(painter: &Painter, wave_rect: Rect, x: f32, secs: f64, tokens: ThemeTokens) {
-    let galley = painter.layout_no_wrap(
-        format_mss(secs),
-        FontId::monospace(11.0),
-        tokens.tooltip_text,
-    );
+    let font = FontId::new(11.0, FontFamily::Name(GEIST_LIGHT_FAMILY.into()));
+    let galley = painter.layout_no_wrap(format_mss(secs), font.clone(), tokens.tooltip_text);
+    // Keep the box a fixed size for all m:ss/mm:ss values so hovering does not
+    // make the tooltip jitter as the digits change.
+    let reference_width = painter
+        .layout_no_wrap("00:00".to_owned(), font, tokens.tooltip_text)
+        .size()
+        .x;
     let text_size = galley.size();
     let padding = Vec2::new(6.0, 3.0);
-    let half_width = text_size.x * 0.5 + padding.x;
+    let box_size = Vec2::new(
+        reference_width.max(text_size.x) + padding.x * 2.0,
+        text_size.y + padding.y * 2.0,
+    );
+    let half_width = box_size.x * 0.5;
     let center_x = if wave_rect.width() >= half_width * 2.0 {
         x.clamp(
             wave_rect.left() + half_width,
@@ -100,15 +108,15 @@ fn draw_time_tooltip(painter: &Painter, wave_rect: Rect, x: f32, secs: f64, toke
         wave_rect.center().x
     };
     let rect = Rect::from_center_size(
-        pos2(
-            center_x,
-            wave_rect.top() + text_size.y * 0.5 + padding.y + 2.0,
-        ),
-        text_size + padding * 2.0,
+        pos2(center_x, wave_rect.top() + box_size.y * 0.5 + 2.0),
+        box_size,
     );
     painter.rect_filled(rect, CornerRadius::same(4), tokens.tooltip_background);
     painter.galley(
-        pos2(rect.left() + padding.x, rect.top() + padding.y),
+        pos2(
+            rect.center().x - text_size.x * 0.5,
+            rect.center().y - text_size.y * 0.5,
+        ),
         galley,
         tokens.tooltip_text,
     );

@@ -172,6 +172,8 @@ pub fn format_track_line(track: &TrackItem) -> String {
     codec.to_string()
 }
 
+/// Fixed width of the playback time cell so changing digits never shift the layout.
+const TIME_CELL_WIDTH: f32 = 96.0;
 /// Minimum horizontal space before the VU meter hides on narrow windows.
 const VU_MIN_WIDTH: f32 = 110.0;
 /// Maximum horizontal space the VU meter takes on wide/fullscreen windows.
@@ -665,7 +667,7 @@ pub fn show_control_bar(
     let button_spacing = 6.0_f32;
     // Eight buttons with seven gaps; buttons stay centered in the window.
     let center_w = 8.0 * control_size.x + 7.0 * button_spacing;
-    let right_w = 205.0_f32;
+    let right_w = TIME_CELL_WIDTH + 140.0;
     let icon_size = 18.0_f32;
 
     let slider_rail_bg = tokens.control_bar_rail;
@@ -897,11 +899,20 @@ pub fn show_control_bar(
 
         let pos_str = format_time(Duration::from_secs_f64(current_pos_secs.max(0.0)));
         let dur_str = format_time(snapshot.duration);
-        right_ui.label(
-            RichText::new(format!("{pos_str} / {dur_str}"))
-                .monospace()
-                .size(12.0)
-                .color(tokens.primary_text),
+        right_ui.allocate_ui_with_layout(
+            Vec2::new(TIME_CELL_WIDTH, control_size.y),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{pos_str} / {dur_str}"))
+                            .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
+                            .size(12.0)
+                            .color(tokens.primary_text),
+                    )
+                    .selectable(false),
+                );
+            },
         );
 
         let mut vol = if state.muted { 0.0 } else { snapshot.volume };
