@@ -12,8 +12,11 @@ use crate::ui::theme::ThemeTokens;
 const ROW_HEIGHT: f32 = 24.0;
 const MANUAL_SCROLL_GUARD: Duration = Duration::from_secs(5);
 const SCROLL_EPSILON: f32 = 0.5;
+const MIN_FLEX_COL_WIDTH: f32 = 48.0;
+const DEFAULT_TITLE_FRACTION: f32 = 0.5;
+const FIXED_COLUMNS_WIDTH: f32 = 24.0 + 32.0 + 42.0 + 54.0;
 
-/// Persistent scroll state for the queue table across frames.
+/// Persistent scroll and column split state for the queue table across frames.
 #[derive(Default)]
 pub struct QueueTableState {
     last_queue_generation: Option<u64>,
@@ -22,6 +25,24 @@ pub struct QueueTableState {
     pending_scroll_offset: Option<f32>,
     last_manual_scroll: Option<Instant>,
     last_available_width: Option<f32>,
+    title_fraction: Option<f32>,
+}
+
+/// Splits the remaining queue width between `title` and `artist` so they can
+/// resize against each other without ever pushing `year` or `length` off-screen.
+fn split_flex_columns(
+    available_width: f32,
+    item_spacing_x: f32,
+    title_fraction: f32,
+) -> (f32, f32) {
+    let spacing = item_spacing_x * 5.0; // 5 gaps between 6 columns
+    let flex_total =
+        (available_width - FIXED_COLUMNS_WIDTH - spacing).max(MIN_FLEX_COL_WIDTH * 2.0);
+    let min_fraction = MIN_FLEX_COL_WIDTH / flex_total;
+    let clamped = title_fraction.clamp(min_fraction, 1.0 - min_fraction);
+    let title_w = flex_total * clamped;
+    let artist_w = flex_total - title_w;
+    (title_w, artist_w)
 }
 
 impl QueueTableState {
@@ -85,21 +106,26 @@ pub fn show_queue_table(
     }
 
     let available_width = ui.available_width();
+    let item_spacing_x = ui.spacing().item_spacing.x;
     let width_changed = state
         .last_available_width
         .is_some_and(|previous| (previous - available_width).abs() > 0.5);
     state.last_available_width = Some(available_width);
 
+    let title_fraction = state.title_fraction.unwrap_or(DEFAULT_TITLE_FRACTION);
+    let (title_w, artist_w) = split_flex_columns(available_width, item_spacing_x, title_fraction);
+    let flex_total = title_w + artist_w;
+
     let mut builder = TableBuilder::new(ui)
         .striped(true)
-        .resizable(true)
+        .resizable(false)
         .sense(Sense::click())
         .animate_scrolling(false)
         .cell_layout(Layout::left_to_right(Align::Center))
         .column(Column::exact(24.0)) // Playing marker
         .column(Column::exact(32.0)) // Track #
-        .column(Column::remainder().at_least(48.0).clip(true)) // Title
-        .column(Column::remainder().at_least(48.0).clip(true)) // Artist
+        .column(Column::exact(title_w).clip(true)) // Title
+        .column(Column::exact(artist_w).clip(true)) // Artist
         .column(Column::exact(42.0)) // Year
         .column(Column::exact(54.0)); // Length
     if width_changed {
@@ -127,6 +153,27 @@ pub fn show_queue_table(
             });
             header.col(|ui| {
                 ui.label(RichText::new("title").strong().color(tokens.secondary_text));
+                // Drag handle on the seam between title and artist so resizing
+                // title trades width with artist instead of overflowing the panel.
+                let col_rect = ui.max_rect();
+                let handle_rect = egui::Rect::from_center_size(
+                    egui::pos2(col_rect.right(), col_rect.center().y),
+                    egui::vec2(8.0, col_rect.height()),
+                );
+                let handle_resp = ui.interact(
+                    handle_rect,
+                    ui.scope_id().with("title_artist_split"),
+                    Sense::drag(),
+                );
+                if handle_resp.hovered() || handle_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if handle_resp.dragged() && flex_total > 0.0 {
+                    let delta = handle_resp.drag_delta().x;
+                    let new_title_w = (title_w + delta)
+                        .clamp(MIN_FLEX_COL_WIDTH, flex_total - MIN_FLEX_COL_WIDTH);
+                    state.title_fraction = Some(new_title_w / flex_total);
+                }
             });
             header.col(|ui| {
                 ui.label(
@@ -258,5 +305,19 @@ mod tests {
         state.set_pending_scroll_offset(320.5);
         assert_eq!(state.pending_scroll_offset.take(), Some(320.5));
         assert_eq!(state.pending_scroll_offset, None);
+    }
+
+    #[test]
+    fn split_flex_columns_never_overflows_or_collapses() {
+        let available = 440.0;
+        let spacing_x = 8.0;
+        let expected_total = available - FIXED_COLUMNS_WIDTH - spacing_x * 5.0;
+
+        for fraction in [-1.0, 0.0, 0.25, 0.5, 0.75, 1.0, 2.0] {
+            let (title_w, artist_w) = split_flex_columns(available, spacing_x, fraction);
+            assert!(title_w >= MIN_FLEX_COL_WIDTH);
+            assert!(artist_w >= MIN_FLEX_COL_WIDTH);
+            assert!((title_w + artist_w - expected_total).abs() < 1.0e-3);
+        }
     }
 }
