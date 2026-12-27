@@ -146,9 +146,36 @@ enum LibraryScanEvent {
     Failed(String),
 }
 
+fn sync_window_title_theme(
+    ctx: &egui::Context,
+    active_theme: egui::Theme,
+    last_theme: &mut Option<egui::Theme>,
+    resend: &mut bool,
+) {
+    // On Windows the native title bar can miss the first theme update
+    // because DWM applies it asynchronously. Apply it once, then
+    // apply it again on the next scheduled frame so the title bar
+    // always matches the app theme when the window opens or changes.
+    let theme_changed = *last_theme != Some(active_theme);
+    if theme_changed || *resend {
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme_for(
+            active_theme,
+        )));
+        if theme_changed {
+            *last_theme = Some(active_theme);
+            *resend = true;
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            *resend = false;
+        }
+    }
+}
+
 pub struct StatisticalPlayerApp {
     settings: Settings,
     settings_open: bool,
+    main_title_theme: Option<egui::Theme>,
+    main_title_theme_resend: bool,
     settings_title_theme: Option<egui::Theme>,
     settings_title_theme_resend: bool,
     settings_dirty: bool,
@@ -200,6 +227,8 @@ impl StatisticalPlayerApp {
         let mut app = Self {
             settings,
             settings_open: false,
+            main_title_theme: None,
+            main_title_theme_resend: false,
             settings_title_theme: None,
             settings_title_theme_resend: false,
             settings_dirty: false,
@@ -297,25 +326,13 @@ impl StatisticalPlayerApp {
                             .send_viewport_cmd(egui::ViewportCommand::InnerSize(fixed));
                     }
                 }
-                // On Windows the native title bar can miss the first theme update
-                // because DWM applies it asynchronously. Apply it once, then
-                // apply it again on the next scheduled frame so the title bar
-                // always matches the app theme when the window opens or changes.
                 let active_theme = ui.ctx().theme();
-                let theme_changed = self.settings_title_theme != Some(active_theme);
-                if theme_changed || self.settings_title_theme_resend {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme_for(
-                            active_theme,
-                        )));
-                    if theme_changed {
-                        self.settings_title_theme = Some(active_theme);
-                        self.settings_title_theme_resend = true;
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
-                    } else {
-                        self.settings_title_theme_resend = false;
-                    }
-                }
+                sync_window_title_theme(
+                    ui.ctx(),
+                    active_theme,
+                    &mut self.settings_title_theme,
+                    &mut self.settings_title_theme_resend,
+                );
                 let tokens = ThemeTokens::for_theme(active_theme);
                 egui::CentralPanel::default().show(ui, |ui| {
                     self.settings_window_contents(ui, tokens);
@@ -784,6 +801,12 @@ impl eframe::App for StatisticalPlayerApp {
         }
 
         let current_theme = ui.ctx().theme();
+        sync_window_title_theme(
+            ui.ctx(),
+            current_theme,
+            &mut self.main_title_theme,
+            &mut self.main_title_theme_resend,
+        );
         let tokens = ThemeTokens::for_theme(current_theme);
         let gutter = ThemeTokens::GUTTER as i8;
         let block_frame = |tokens: ThemeTokens| {
