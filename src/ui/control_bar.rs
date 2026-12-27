@@ -774,7 +774,7 @@ pub fn show_control_bar(
             control_size,
             icon_size,
             tokens.primary_text,
-            "Stop",
+            "stop",
         )
         .clicked()
         {
@@ -787,7 +787,7 @@ pub fn show_control_bar(
             control_size,
             icon_size,
             tokens.primary_text,
-            "Restart track",
+            "restart track",
         )
         .clicked()
         {
@@ -800,7 +800,7 @@ pub fn show_control_bar(
             control_size,
             icon_size,
             tokens.primary_text,
-            "Previous track",
+            "previous track",
         )
         .clicked()
         {
@@ -808,9 +808,9 @@ pub fn show_control_bar(
         }
 
         let (play_icon, play_tooltip) = if snapshot.state == PlaybackState::Playing {
-            (icons::PAUSE, "Pause")
+            (icons::PAUSE, "pause")
         } else {
-            (icons::PLAY, "Play")
+            (icons::PLAY, "play")
         };
         if icons::icon_button(
             &mut center_ui,
@@ -831,7 +831,7 @@ pub fn show_control_bar(
             control_size,
             icon_size,
             tokens.primary_text,
-            "Next track",
+            "next track",
         )
         .clicked()
         {
@@ -844,7 +844,7 @@ pub fn show_control_bar(
             control_size,
             icon_size,
             tokens.primary_text,
-            "Randomize upcoming queue",
+            "randomize upcoming queue",
         )
         .clicked()
         {
@@ -852,9 +852,9 @@ pub fn show_control_bar(
         }
 
         let (repeat_icon, repeat_color, repeat_tooltip) = match snapshot.repeat_mode {
-            RepeatMode::Off => (icons::REPEAT, tokens.secondary_text, "Repeat: Off"),
-            RepeatMode::Queue => (icons::REPEAT, tokens.accent, "Repeat: Queue"),
-            RepeatMode::Track => (icons::REPEAT_ONCE, tokens.accent, "Repeat: Track"),
+            RepeatMode::Off => (icons::REPEAT, tokens.secondary_text, "repeat: off"),
+            RepeatMode::Queue => (icons::REPEAT, tokens.accent, "repeat: queue"),
+            RepeatMode::Track => (icons::REPEAT_ONCE, tokens.accent, "repeat: track"),
         };
         if icons::icon_button(
             &mut center_ui,
@@ -875,7 +875,7 @@ pub fn show_control_bar(
             control_size,
             icon_size,
             tokens.primary_text,
-            "Settings",
+            "settings",
         )
         .clicked()
         {
@@ -926,9 +926,9 @@ pub fn show_control_bar(
         });
 
         let (mute_icon, mute_color, mute_tip) = if state.muted || snapshot.volume <= 0.0001 {
-            (icons::VOLUME_MUTED, tokens.secondary_text, "Unmute")
+            (icons::VOLUME_MUTED, tokens.secondary_text, "unmute")
         } else {
-            (icons::VOLUME_HIGH, tokens.primary_text, "Mute")
+            (icons::VOLUME_HIGH, tokens.primary_text, "mute")
         };
         if icons::icon_button(
             &mut right_ui,
