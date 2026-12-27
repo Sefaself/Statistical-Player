@@ -141,3 +141,22 @@ pub fn apply_theme_preference(ctx: &egui::Context, setting: ThemeSetting) {
     };
     ctx.set_theme(pref);
 }
+
+/// Maps the active app theme to the native window theme command.
+pub fn system_theme_for(theme: Theme) -> egui::SystemTheme {
+    match theme {
+        Theme::Dark => egui::SystemTheme::Dark,
+        Theme::Light => egui::SystemTheme::Light,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_theme_matches_active_app_theme() {
+        assert_eq!(system_theme_for(Theme::Light), egui::SystemTheme::Light);
+        assert_eq!(system_theme_for(Theme::Dark), egui::SystemTheme::Dark);
+    }
+}

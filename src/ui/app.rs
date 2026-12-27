@@ -24,7 +24,7 @@ use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
 use crate::ui::frame_clock::FrameClock;
 use crate::ui::queue_table::{QueueTableState, show_queue_table};
-use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming};
+use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming, system_theme_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FolderPickMode {
@@ -44,6 +44,8 @@ enum LibraryScanEvent {
 pub struct StatisticalPlayerApp {
     settings: Settings,
     settings_open: bool,
+    settings_title_theme: Option<egui::Theme>,
+    settings_title_theme_resend: bool,
     settings_dirty: bool,
     settings_save_deadline: Option<Instant>,
     player: PlayerHandle,
@@ -93,6 +95,8 @@ impl StatisticalPlayerApp {
         let mut app = Self {
             settings,
             settings_open: false,
+            settings_title_theme: None,
+            settings_title_theme_resend: false,
             settings_dirty: false,
             settings_save_deadline: None,
             player,
@@ -153,6 +157,8 @@ impl StatisticalPlayerApp {
 
     fn show_settings_window(&mut self, ctx: &egui::Context, _tokens: ThemeTokens) {
         if !self.settings_open {
+            self.settings_title_theme = None;
+            self.settings_title_theme_resend = false;
             return;
         }
         let builder = egui::ViewportBuilder::default()
@@ -166,7 +172,26 @@ impl StatisticalPlayerApp {
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     self.settings_open = false;
                 }
-                let tokens = ThemeTokens::for_theme(ui.ctx().theme());
+                // On Windows the native title bar can miss the first theme update
+                // because DWM applies it asynchronously. Apply it once, then
+                // apply it again on the next scheduled frame so the title bar
+                // always matches the app theme when the window opens or changes.
+                let active_theme = ui.ctx().theme();
+                let theme_changed = self.settings_title_theme != Some(active_theme);
+                if theme_changed || self.settings_title_theme_resend {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme_for(
+                            active_theme,
+                        )));
+                    if theme_changed {
+                        self.settings_title_theme = Some(active_theme);
+                        self.settings_title_theme_resend = true;
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    } else {
+                        self.settings_title_theme_resend = false;
+                    }
+                }
+                let tokens = ThemeTokens::for_theme(active_theme);
                 egui::CentralPanel::default().show(ui, |ui| {
                     self.settings_window_contents(ui, tokens);
                 });
