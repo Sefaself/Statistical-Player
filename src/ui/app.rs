@@ -68,10 +68,12 @@ fn theme_option_button(
 ) -> egui::Response {
     let (fill, stroke) = theme_option_colors(tokens, selected);
     ui.scope(|ui| {
-        // Prevent egui's default hover/active expansion from resizing the button.
+        // Prevent egui's default widget expansion from resizing the button on hover.
         let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.expansion = 0.0;
         widgets.hovered.expansion = 0.0;
         widgets.active.expansion = 0.0;
+        widgets.open.expansion = 0.0;
         ui.add(
             egui::Button::new(RichText::new(text).color(tokens.primary_text))
                 .selected(selected)
