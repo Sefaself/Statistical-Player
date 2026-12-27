@@ -176,11 +176,12 @@ fn volume_slider(
     painter.rect_filled(rail, CornerRadius::same(2), rail_bg);
     let filled = Rect::from_min_max(rail.min, pos2(knob_x, rail.max.y));
     painter.rect_filled(filled, CornerRadius::same(2), tokens.control_bar_fill);
-    painter.circle_filled(
-        pos2(knob_x, center_y),
-        VOLUME_KNOB_RADIUS,
-        tokens.primary_text,
-    );
+    let knob_radius = if response.hovered() || response.dragged() {
+        VOLUME_KNOB_HOVER_RADIUS
+    } else {
+        VOLUME_KNOB_RADIUS
+    };
+    painter.circle_filled(pos2(knob_x, center_y), knob_radius, tokens.primary_text);
 
     (*value - old_value).abs() > 1.0e-4
 }
@@ -235,6 +236,7 @@ const VOLUME_SLIDER_WIDTH: f32 = 84.0;
 const VOLUME_RAIL_HEIGHT: f32 = 3.0;
 /// Radius of the small volume slider knob.
 const VOLUME_KNOB_RADIUS: f32 = 4.0;
+const VOLUME_KNOB_HOVER_RADIUS: f32 = 5.5;
 /// Minimum horizontal space before the VU meter hides on narrow windows.
 const VU_MIN_WIDTH: f32 = 110.0;
 /// Maximum horizontal space the VU meter takes on wide/fullscreen windows.
