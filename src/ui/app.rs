@@ -50,6 +50,33 @@ fn settings_viewport_builder() -> egui::ViewportBuilder {
         .with_maximize_button(false)
 }
 
+/// Fill and outline colors for a settings theme button.
+fn theme_option_colors(tokens: ThemeTokens, selected: bool) -> (egui::Color32, egui::Color32) {
+    if selected {
+        (tokens.raised, tokens.accent)
+    } else {
+        (tokens.panel, tokens.border)
+    }
+}
+
+/// Draws one theme choice with a visible outline whether it is selected or not.
+fn theme_option_button(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    selected: bool,
+    text: &str,
+) -> egui::Response {
+    let (fill, stroke) = theme_option_colors(tokens, selected);
+    ui.add(
+        egui::Button::new(RichText::new(text).color(tokens.primary_text))
+            .selected(selected)
+            .frame(true)
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .corner_radius(egui::CornerRadius::same(ThemeTokens::INNER_RADIUS)),
+    )
+}
+
 fn settings_section_title(ui: &mut egui::Ui, tokens: ThemeTokens, text: &str) {
     ui.label(
         RichText::new(text)
@@ -364,9 +391,17 @@ impl StatisticalPlayerApp {
         settings_row(ui, tokens, "theme", |ui| {
             // Right-to-left layout, so add options in reverse to display
             // them as system, dark, light from left to right.
-            ui.selectable_value(&mut theme, ThemeSetting::Light, "light");
-            ui.selectable_value(&mut theme, ThemeSetting::Dark, "dark");
-            ui.selectable_value(&mut theme, ThemeSetting::System, "system");
+            for (value, label) in [
+                (ThemeSetting::Light, "light"),
+                (ThemeSetting::Dark, "dark"),
+                (ThemeSetting::System, "system"),
+            ] {
+                if theme_option_button(ui, tokens, theme == value, label).clicked()
+                    && theme != value
+                {
+                    theme = value;
+                }
+            }
         });
         if theme != self.settings.theme {
             self.settings.theme = theme;
@@ -1022,5 +1057,19 @@ mod tests {
         assert_eq!(builder.maximized, Some(false));
         assert_eq!(builder.fullscreen, Some(false));
         assert_eq!(builder.maximize_button, Some(false));
+    }
+
+    #[test]
+    fn unselected_theme_button_has_a_visible_outline() {
+        for tokens in [ThemeTokens::DARK, ThemeTokens::LIGHT] {
+            let (fill, stroke) = theme_option_colors(tokens, false);
+            assert_eq!(fill, tokens.panel);
+            assert_eq!(stroke, tokens.border);
+            assert_ne!(fill, stroke);
+            let (selected_fill, selected_stroke) = theme_option_colors(tokens, true);
+            assert_eq!(selected_fill, tokens.raised);
+            assert_eq!(selected_stroke, tokens.accent);
+            assert_ne!(selected_fill, fill);
+        }
     }
 }
