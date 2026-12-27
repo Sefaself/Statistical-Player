@@ -101,7 +101,7 @@ pub fn show_queue_table(
         .column(Column::remainder().at_least(48.0).clip(true)) // Title
         .column(Column::remainder().at_least(48.0).clip(true)) // Artist
         .column(Column::exact(42.0)) // Year
-        .column(Column::exact(54.0)); // Length
+        .column(Column::exact(54.0).resizable(false)); // Length
     if width_changed {
         // Recompute columns from the new width instead of keeping stale widths
         // from before the window was resized.
@@ -126,22 +126,22 @@ pub fn show_queue_table(
                 ui.label(RichText::new("#").strong().color(tokens.secondary_text));
             });
             header.col(|ui| {
-                ui.label(RichText::new("Title").strong().color(tokens.secondary_text));
+                ui.label(RichText::new("title").strong().color(tokens.secondary_text));
             });
             header.col(|ui| {
                 ui.label(
-                    RichText::new("Artist")
+                    RichText::new("artist")
                         .strong()
                         .color(tokens.secondary_text),
                 );
             });
             header.col(|ui| {
-                ui.label(RichText::new("Year").strong().color(tokens.secondary_text));
+                ui.label(RichText::new("year").strong().color(tokens.secondary_text));
             });
             header.col(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Length")
+                        RichText::new("length")
                             .strong()
                             .color(tokens.secondary_text),
                     );
