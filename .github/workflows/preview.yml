@@ -1,0 +1,91 @@
+# Builds macOS and Linux preview packages for an existing tag and adds them
+# to that tag's existing release. Run it by hand from the Actions tab.
+name: preview
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build
+        required: true
+        default: v0.4.0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-apple-silicon
+          - os: macos-15-intel
+            name: macos-intel
+          - os: ubuntu-24.04
+            name: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux system packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo build --release --locked
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          app="dist/Statistical Player.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp target/release/statistical-player "$app/Contents/MacOS/"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Statistical Player</string>
+            <key>CFBundleIdentifier</key><string>io.github.sefaself.statistical-player</string>
+            <key>CFBundleExecutable</key><string>statistical-player</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
+            <key>CFBundleVersion</key><string>${TAG#v}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$app/Contents/Info.plist"
+          # Ad-hoc signature: not notarized, so macOS still warns on first launch.
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" "statistical-player-$TAG-${{ matrix.name }}.zip"
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          dir="statistical-player-$TAG-${{ matrix.name }}"
+          mkdir "$dir"
+          cp target/release/statistical-player LICENSE README.md assets/fonts/OFL.txt "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            *.zip
+            *.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" *.zip *.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
