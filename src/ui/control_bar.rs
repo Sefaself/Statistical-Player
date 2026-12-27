@@ -19,7 +19,7 @@ use crate::core::{
 use crate::library::art::load_track_cover_pixels;
 use crate::library::db::{default_db_path, open_default_db};
 use crate::library::waveform_store::{WaveformEvent, WaveformJob, WaveformWorker};
-use crate::ui::fonts::{GEIST_BOLD_FAMILY, GEIST_LIGHT_FAMILY};
+use crate::ui::fonts::{GEIST_BOLD_FAMILY, GEIST_LIGHT_FAMILY, PHOSPHOR_FONT_FAMILY};
 use crate::ui::frame_clock::FrameTime;
 use crate::ui::icons;
 use crate::ui::playback_clock::PlaybackClock;
@@ -40,7 +40,8 @@ pub struct ControlBarState {
     tint_cache: HashMap<PathBuf, Color32>,
     tint_track_path: Option<PathBuf>,
     tint_color: Color32,
-    tint_rx: Option<Receiver<(PathBuf, Color32)>>,
+    tint_rx: Option<Receiver<(PathBuf, Color32, Option<ColorImage>)>>,
+    cover_texture: Option<TextureHandle>,
 }
 
 impl Default for ControlBarState {
@@ -58,6 +59,7 @@ impl Default for ControlBarState {
             tint_track_path: None,
             tint_color: GRADIENT_NEUTRAL_START,
             tint_rx: None,
+            cover_texture: None,
         }
     }
 }
@@ -221,6 +223,12 @@ pub fn format_track_line(track: &TrackItem) -> String {
 
 /// Fixed width of the playback time cell so changing digits never shift the layout.
 const TIME_CELL_WIDTH: f32 = 96.0;
+/// Size of the now-playing cover thumbnail in the control bar.
+const COVER_SIZE: f32 = 56.0;
+/// Corner radius of the now-playing cover thumbnail.
+const COVER_RADIUS: u8 = 8;
+/// Space between the cover thumbnail and the text beside it.
+const COVER_TEXT_GAP: f32 = 10.0;
 /// Width of the volume slider rail.
 const VOLUME_SLIDER_WIDTH: f32 = 84.0;
 /// Thickness of the slim volume slider rail.
@@ -347,6 +355,36 @@ fn control_bar_tint(raw_tint: Color32, tokens: ThemeTokens) -> Color32 {
     }
 }
 
+/// Returns the album cover thumbnail cache path for a track, if it exists in the DB.
+fn album_cover_thumb_path(track_path: &std::path::Path) -> Option<PathBuf> {
+    let cache_dir = Settings::cache_dir()?;
+    let conn = open_default_db().ok()?;
+    let path_str = track_path.to_string_lossy().into_owned();
+    let cover_key: Option<String> = conn
+        .query_row(
+            "SELECT a.cover_key FROM tracks t
+             JOIN albums a ON a.id = t.album_id
+             WHERE t.path = ?1",
+            [&path_str],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let key = cover_key?;
+    Some(cache_dir.join("art").join(format!("{key}.jpg")))
+}
+
+/// Loads the current track's album thumbnail from the library cache, off the UI thread.
+fn load_track_cover_image(track_path: &std::path::Path) -> Option<ColorImage> {
+    let thumb_path = album_cover_thumb_path(track_path)?;
+    let img = image::open(&thumb_path).ok()?;
+    let rgba = img.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}
+
 /// Uses the current track's embedded cover when present, otherwise falls back
 /// to the album cover thumbnail from the library cache.
 fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
@@ -361,24 +399,9 @@ fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
         return extract_dominant_color(&pixels);
     }
 
-    let Ok(conn) = open_default_db() else {
+    let Some(thumb_path) = album_cover_thumb_path(track_path) else {
         return GRADIENT_NEUTRAL_START;
     };
-    let path_str = track_path.to_string_lossy().into_owned();
-    let cover_key: Option<String> = conn
-        .query_row(
-            "SELECT a.cover_key FROM tracks t
-             JOIN albums a ON a.id = t.album_id
-             WHERE t.path = ?1",
-            [&path_str],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
-    let Some(key) = cover_key else {
-        return GRADIENT_NEUTRAL_START;
-    };
-    let thumb_path = cache_dir.join("art").join(format!("{key}.jpg"));
     let Ok(img) = image::open(&thumb_path) else {
         return GRADIENT_NEUTRAL_START;
     };
@@ -390,38 +413,53 @@ fn load_track_tint_color(track_path: &std::path::Path) -> Color32 {
     extract_dominant_color(&pixels)
 }
 
-/// Starts an off-thread tint lookup when the playing track changes and drains results.
-fn sync_tint(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &egui::Context) {
+/// Starts off-thread tint and cover thumbnail lookups when the playing track
+/// changes and drains results. Both run on one worker thread to avoid parallel
+/// reads from the hard disk.
+fn sync_track_art(state: &mut ControlBarState, snapshot: &PlayerSnapshot, ctx: &egui::Context) {
     let current_path = snapshot.current_track().map(|t| t.path.clone());
     if state.tint_track_path != current_path {
         state.tint_track_path = current_path.clone();
+        state.tint_color = GRADIENT_NEUTRAL_START;
+        state.cover_texture = None;
+        state.tint_rx = None;
         if let Some(path) = current_path {
-            if let Some(&cached) = state.tint_cache.get(&path) {
+            let cached_tint = state.tint_cache.get(&path).copied();
+            if let Some(cached) = cached_tint {
                 state.tint_color = cached;
-            } else {
-                state.tint_color = GRADIENT_NEUTRAL_START;
-                let (tx, rx) = unbounded();
-                state.tint_rx = Some(rx);
-                let repaint_ctx = ctx.clone();
-                let _ = std::thread::Builder::new()
-                    .name("control-bar-tint".to_string())
-                    .spawn(move || {
-                        let color = load_track_tint_color(&path);
-                        let _ = tx.send((path, color));
-                        repaint_ctx.request_repaint();
-                    });
             }
-        } else {
-            state.tint_color = GRADIENT_NEUTRAL_START;
+            let (tx, rx) = unbounded();
+            state.tint_rx = Some(rx);
+            let repaint_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("control-bar-art".to_string())
+                .spawn(move || {
+                    let color = cached_tint.unwrap_or_else(|| load_track_tint_color(&path));
+                    let cover = load_track_cover_image(&path);
+                    let _ = tx.send((path, color, cover));
+                    repaint_ctx.request_repaint();
+                });
         }
     }
 
-    if let Some(rx) = state.tint_rx.as_ref() {
-        while let Ok((path, color)) = rx.try_recv() {
+    if let Some(rx) = state.tint_rx.take() {
+        let mut keep_rx = true;
+        while let Ok((path, color, cover)) = rx.try_recv() {
+            keep_rx = false;
             state.tint_cache.insert(path.clone(), color);
             if state.tint_track_path.as_deref() == Some(path.as_path()) {
                 state.tint_color = color;
+                state.cover_texture = cover.map(|image| {
+                    ctx.load_texture(
+                        format!("control_bar_cover_{}", path.display()),
+                        image,
+                        TextureOptions::LINEAR,
+                    )
+                });
             }
+        }
+        if keep_rx {
+            state.tint_rx = Some(rx);
         }
     }
 }
@@ -664,8 +702,39 @@ fn draw_vu_meter(
     }
 }
 
+/// Draws the 56 px now-playing cover, or a rounded placeholder when none is loaded.
+fn draw_control_bar_cover(
+    ui: &Ui,
+    rect: Rect,
+    texture: Option<&TextureHandle>,
+    tokens: ThemeTokens,
+) {
+    if let Some(texture) = texture {
+        egui::Image::new(texture)
+            .corner_radius(CornerRadius::same(COVER_RADIUS))
+            .paint_at(ui, rect);
+        return;
+    }
+    let painter = ui.painter();
+    let corner = CornerRadius::same(COVER_RADIUS);
+    painter.rect_filled(rect, corner, tokens.inset);
+    painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0, tokens.border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icons::MUSIC_NOTE,
+        FontId::new(24.0, FontFamily::Name(PHOSPHOR_FONT_FAMILY.into())),
+        tokens.secondary_text,
+    );
+}
+
 /// Renders the bottom control bar:
-/// - Top row: fixed-width left now-playing cell (title, artist, format line),
+/// - Top row: fixed-width left now-playing cell (cover, title, artist, format line),
 ///   horizontally centered transport buttons, fixed-width right volume + time cell.
 /// - Bottom row: full-width waveform seekbar block.
 pub fn show_control_bar(
@@ -677,7 +746,7 @@ pub fn show_control_bar(
     tokens: ThemeTokens,
 ) -> bool {
     sync_waveform(state, snapshot, ui.ctx());
-    sync_tint(state, snapshot, ui.ctx());
+    sync_track_art(state, snapshot, ui.ctx());
 
     // All playback motion runs from the shared UI frame clock.
     let is_playing = snapshot.state == PlaybackState::Playing;
@@ -758,55 +827,67 @@ pub fn show_control_bar(
         pos2(vu_left + vu_width, avail_rect.bottom()),
     );
 
-    // 1. Left cell: Title, Artist, Format line (truncated with ellipsis, no wrap)
+    // 1. Left cell: 56 px cover with title, artist, format line beside it
     if left_rect.width() > 8.0 {
         let mut left_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(left_rect)
-                .layout(Layout::top_down(Align::Min)),
+                .layout(Layout::left_to_right(Align::Center)),
         );
         left_ui.set_clip_rect(left_rect);
-        left_ui.spacing_mut().item_spacing.y = 1.0;
+        left_ui.spacing_mut().item_spacing.x = COVER_TEXT_GAP;
+        let (cover_rect, _) = left_ui.allocate_exact_size(Vec2::splat(COVER_SIZE), Sense::hover());
+        draw_control_bar_cover(&left_ui, cover_rect, state.cover_texture.as_ref(), tokens);
 
-        if let Some(track) = snapshot.current_track() {
-            left_ui.add(
-                egui::Label::new(
-                    RichText::new(&track.title)
-                        .family(FontFamily::Name(GEIST_BOLD_FAMILY.into()))
-                        .size(16.0)
-                        .color(tokens.primary_text),
-                )
-                .truncate(),
-            );
-            left_ui.add(
-                egui::Label::new(
-                    RichText::new(&track.artist)
-                        .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
-                        .size(12.0)
-                        .color(tokens.secondary_text),
-                )
-                .truncate(),
-            );
-            let fmt_line = format_track_line(track);
-            if !fmt_line.is_empty() {
-                left_ui.add(
-                    egui::Label::new(
-                        RichText::new(fmt_line)
-                            .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
-                            .size(11.0)
-                            .color(tokens.secondary_text),
-                    )
-                    .truncate(),
-                );
-            }
-        } else {
-            left_ui.add(
-                egui::Label::new(
-                    RichText::new("Nothing playing")
-                        .italics()
-                        .color(tokens.secondary_text),
-                )
-                .truncate(),
+        let text_width = (left_rect.width() - COVER_SIZE - COVER_TEXT_GAP).max(0.0);
+        if text_width > 0.0 {
+            left_ui.allocate_ui_with_layout(
+                Vec2::new(text_width, left_rect.height()),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if let Some(track) = snapshot.current_track() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.title)
+                                    .family(FontFamily::Name(GEIST_BOLD_FAMILY.into()))
+                                    .size(16.0)
+                                    .color(tokens.primary_text),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.artist)
+                                    .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
+                                    .size(12.0)
+                                    .color(tokens.secondary_text),
+                            )
+                            .truncate(),
+                        );
+                        let fmt_line = format_track_line(track);
+                        if !fmt_line.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(fmt_line)
+                                        .family(FontFamily::Name(GEIST_LIGHT_FAMILY.into()))
+                                        .size(11.0)
+                                        .color(tokens.secondary_text),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Nothing playing")
+                                    .italics()
+                                    .color(tokens.secondary_text),
+                            )
+                            .truncate(),
+                        );
+                    }
+                },
             );
         }
     }
