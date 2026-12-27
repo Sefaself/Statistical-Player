@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.4.0 (2026-12-27), early beta
+
+### Added
+- New layout of rounded blocks, with the Geist font.
+- Control bar tinted by the current track's cover art, with a cover thumbnail.
+- Draggable splitter between the queue and the right column.
+- Draggable width between the title and artist columns.
+- Window size, maximized state and splitter position are remembered.
+
+### Changed
+- Redesigned settings window with a fixed size.
+- New slim volume slider, lowercase interface text.
+- Windows uses DirectX 12 by default. `WGPU_BACKEND` overrides it.
+
+### Fixed
+- Resizing on Windows could leave the window stuck at about 1 FPS.
+- Resuming after a pause skipped ahead.
+- Removing a library folder left its albums in the library.
+- The top bar grew while a folder was loading.
+- Light mode readability in the control bar and seek tooltip.
+- The coverflow was clipped at the minimum window width.
+
+### Known issues
+- On Windows in light mode, the title bar can stay dark until the window
+  regains focus.
+- The playhead can briefly lag when a track starts.
+- The search field is a placeholder.
+
 ## v0.3.0 (2026-12-25), early beta
 
 ### Added
