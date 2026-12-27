@@ -59,31 +59,52 @@ fn theme_option_colors(tokens: ThemeTokens, selected: bool) -> (egui::Color32, e
     }
 }
 
-/// Draws one theme choice with a visible outline whether it is selected or not.
+/// Draws one theme choice with a visible outline whether it is selected or not,
+/// highlighting on hover without changing size.
 fn theme_option_button(
     ui: &mut egui::Ui,
     tokens: ThemeTokens,
     selected: bool,
     text: &str,
 ) -> egui::Response {
-    let (fill, stroke) = theme_option_colors(tokens, selected);
-    ui.scope(|ui| {
-        // Prevent egui's default widget expansion from resizing the button on hover.
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.inactive.expansion = 0.0;
-        widgets.hovered.expansion = 0.0;
-        widgets.active.expansion = 0.0;
-        widgets.open.expansion = 0.0;
-        ui.add(
-            egui::Button::new(RichText::new(text).color(tokens.primary_text))
-                .selected(selected)
-                .frame(true)
-                .fill(fill)
-                .stroke(egui::Stroke::new(1.0, stroke))
-                .corner_radius(egui::CornerRadius::same(ThemeTokens::INNER_RADIUS)),
-        )
-    })
-    .inner
+    let (base_fill, base_stroke) = theme_option_colors(tokens, selected);
+    let padding = ui.spacing().button_padding;
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_id, tokens.primary_text);
+    let desired_size = galley.size() + padding * 2.0;
+    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+
+    let fill = if response.is_pointer_button_down_on() || response.hovered() {
+        tokens.raised
+    } else {
+        base_fill
+    };
+    let stroke = if selected {
+        tokens.accent
+    } else if response.hovered() {
+        tokens.secondary_text
+    } else {
+        base_stroke
+    };
+
+    let corner = egui::CornerRadius::same(ThemeTokens::INNER_RADIUS);
+    let painter = ui.painter();
+    painter.rect_filled(rect, corner, fill);
+    painter.rect_stroke(
+        rect,
+        corner,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        tokens.primary_text,
+    );
+
+    response
 }
 
 fn settings_section_title(ui: &mut egui::Ui, tokens: ThemeTokens, text: &str) {
