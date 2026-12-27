@@ -768,8 +768,36 @@ impl eframe::App for StatisticalPlayerApp {
         let frame = self
             .frame_clock
             .begin(frame_started, self.settings.target_fps);
-        let is_visible = ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false));
+        let (is_minimized, is_maximized, is_fullscreen, inner_size) = ui.ctx().input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.minimized.unwrap_or(false),
+                viewport.maximized.unwrap_or(false),
+                viewport.fullscreen.unwrap_or(false),
+                viewport.inner_rect.map(|r| r.size()),
+            )
+        });
+        let is_visible = !is_minimized;
         self.window_visible.store(is_visible, Ordering::Relaxed);
+
+        if is_visible {
+            let expanded = is_maximized || is_fullscreen;
+            if self.settings.window_maximized != expanded {
+                self.settings.window_maximized = expanded;
+                self.mark_settings_dirty();
+            }
+            if !expanded
+                && let Some(size) = inner_size
+                && size.x >= 960.0
+                && size.y >= 600.0
+                && ((size.x - self.settings.window_width).abs() > 1.0
+                    || (size.y - self.settings.window_height).abs() > 1.0)
+            {
+                self.settings.window_width = size.x;
+                self.settings.window_height = size.y;
+                self.mark_settings_dirty();
+            }
+        }
 
         // Poll loader/picker channels and read latest snapshot (no request_repaint here!)
         self.poll_background_events(ui.ctx());

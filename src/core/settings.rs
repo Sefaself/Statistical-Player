@@ -28,6 +28,9 @@ pub struct Settings {
     pub window_width: f32,
     /// Last window height in logical points.
     pub window_height: f32,
+    /// Whether the main window was maximized (or fullscreen) when last closed.
+    #[serde(default)]
+    pub window_maximized: bool,
     /// Whether closing the main window leaves playback running in the background.
     pub keep_playing_in_background: bool,
     /// Target frame rate for live visualizers (15, 30, or 60).
@@ -54,6 +57,7 @@ impl Default for Settings {
             theme: ThemeSetting::System,
             window_width: 1360.0,
             window_height: 720.0,
+            window_maximized: false,
             keep_playing_in_background: true,
             visualizer_fps: 30,
             target_fps: default_target_fps(),

@@ -175,6 +175,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_width, settings.window_height])
             .with_min_inner_size([960.0, 600.0])
+            .with_maximized(settings.window_maximized)
             .with_title("Statistical Player"),
         ..Default::default()
     };
