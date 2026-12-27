@@ -18,6 +18,8 @@ pub const REPEAT_ONCE: char = '\u{e3f8}';
 pub const VOLUME_HIGH: char = '\u{e44a}';
 pub const VOLUME_MUTED: char = '\u{e45a}';
 pub const SETTINGS: char = '\u{e270}';
+pub const MAGNIFYING_GLASS: char = '\u{e30c}';
+pub const MUSIC_NOTE: char = '\u{e33e}';
 
 /// Creates `RichText` rendering a Phosphor icon glyph at `size` and `color`.
 pub fn icon_text(icon: char, size: f32, color: Color32) -> RichText {

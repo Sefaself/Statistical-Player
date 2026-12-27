@@ -24,6 +24,7 @@ use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
 use crate::ui::fonts::GEIST_BOLD_FAMILY;
 use crate::ui::frame_clock::FrameClock;
+use crate::ui::icons;
 use crate::ui::queue_table::{QueueTableState, show_queue_table};
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming, system_theme_for};
 
@@ -47,6 +48,63 @@ fn settings_viewport_builder() -> egui::ViewportBuilder {
         .with_maximized(false)
         .with_fullscreen(false)
         .with_maximize_button(false)
+}
+
+/// Fill and outline colors for a settings theme button.
+fn theme_option_colors(tokens: ThemeTokens, selected: bool) -> (egui::Color32, egui::Color32) {
+    if selected {
+        (tokens.raised, tokens.accent)
+    } else {
+        (tokens.panel, tokens.border)
+    }
+}
+
+/// Draws one theme choice with a visible outline whether it is selected or not,
+/// highlighting on hover without changing size.
+fn theme_option_button(
+    ui: &mut egui::Ui,
+    tokens: ThemeTokens,
+    selected: bool,
+    text: &str,
+) -> egui::Response {
+    let (base_fill, base_stroke) = theme_option_colors(tokens, selected);
+    let padding = ui.spacing().button_padding;
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_id, tokens.primary_text);
+    let desired_size = galley.size() + padding * 2.0;
+    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+
+    let fill = if response.is_pointer_button_down_on() || response.hovered() {
+        tokens.raised
+    } else {
+        base_fill
+    };
+    let stroke = if selected {
+        tokens.accent
+    } else if response.hovered() {
+        tokens.secondary_text
+    } else {
+        base_stroke
+    };
+
+    let corner = egui::CornerRadius::same(ThemeTokens::INNER_RADIUS);
+    let painter = ui.painter();
+    painter.rect_filled(rect, corner, fill);
+    painter.rect_stroke(
+        rect,
+        corner,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        tokens.primary_text,
+    );
+
+    response
 }
 
 fn settings_section_title(ui: &mut egui::Ui, tokens: ThemeTokens, text: &str) {
@@ -88,9 +146,36 @@ enum LibraryScanEvent {
     Failed(String),
 }
 
+fn sync_window_title_theme(
+    ctx: &egui::Context,
+    active_theme: egui::Theme,
+    last_theme: &mut Option<egui::Theme>,
+    resend: &mut bool,
+) {
+    // On Windows the native title bar can miss the first theme update
+    // because DWM applies it asynchronously. Apply it once, then
+    // apply it again on the next scheduled frame so the title bar
+    // always matches the app theme when the window opens or changes.
+    let theme_changed = *last_theme != Some(active_theme);
+    if theme_changed || *resend {
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme_for(
+            active_theme,
+        )));
+        if theme_changed {
+            *last_theme = Some(active_theme);
+            *resend = true;
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            *resend = false;
+        }
+    }
+}
+
 pub struct StatisticalPlayerApp {
     settings: Settings,
     settings_open: bool,
+    main_title_theme: Option<egui::Theme>,
+    main_title_theme_resend: bool,
     settings_title_theme: Option<egui::Theme>,
     settings_title_theme_resend: bool,
     settings_dirty: bool,
@@ -142,6 +227,8 @@ impl StatisticalPlayerApp {
         let mut app = Self {
             settings,
             settings_open: false,
+            main_title_theme: None,
+            main_title_theme_resend: false,
             settings_title_theme: None,
             settings_title_theme_resend: false,
             settings_dirty: false,
@@ -239,25 +326,13 @@ impl StatisticalPlayerApp {
                             .send_viewport_cmd(egui::ViewportCommand::InnerSize(fixed));
                     }
                 }
-                // On Windows the native title bar can miss the first theme update
-                // because DWM applies it asynchronously. Apply it once, then
-                // apply it again on the next scheduled frame so the title bar
-                // always matches the app theme when the window opens or changes.
                 let active_theme = ui.ctx().theme();
-                let theme_changed = self.settings_title_theme != Some(active_theme);
-                if theme_changed || self.settings_title_theme_resend {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme_for(
-                            active_theme,
-                        )));
-                    if theme_changed {
-                        self.settings_title_theme = Some(active_theme);
-                        self.settings_title_theme_resend = true;
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
-                    } else {
-                        self.settings_title_theme_resend = false;
-                    }
-                }
+                sync_window_title_theme(
+                    ui.ctx(),
+                    active_theme,
+                    &mut self.settings_title_theme,
+                    &mut self.settings_title_theme_resend,
+                );
                 let tokens = ThemeTokens::for_theme(active_theme);
                 egui::CentralPanel::default().show(ui, |ui| {
                     self.settings_window_contents(ui, tokens);
@@ -330,7 +405,13 @@ impl StatisticalPlayerApp {
 
         let mut follow = self.settings.follow_playing_track;
         if settings_row(ui, tokens, "follow playing track", |ui| {
-            ui.add(egui::Checkbox::without_text(&mut follow)).changed()
+            ui.scope(|ui| {
+                // Ensure the checkbox box has a visible border when not hovered.
+                ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                    egui::Stroke::new(1.0, tokens.border);
+                ui.add(egui::Checkbox::without_text(&mut follow)).changed()
+            })
+            .inner
         }) {
             self.settings.follow_playing_track = follow;
             self.mark_settings_dirty();
@@ -363,9 +444,17 @@ impl StatisticalPlayerApp {
         settings_row(ui, tokens, "theme", |ui| {
             // Right-to-left layout, so add options in reverse to display
             // them as system, dark, light from left to right.
-            ui.selectable_value(&mut theme, ThemeSetting::Light, "light");
-            ui.selectable_value(&mut theme, ThemeSetting::Dark, "dark");
-            ui.selectable_value(&mut theme, ThemeSetting::System, "system");
+            for (value, label) in [
+                (ThemeSetting::Light, "light"),
+                (ThemeSetting::Dark, "dark"),
+                (ThemeSetting::System, "system"),
+            ] {
+                if theme_option_button(ui, tokens, theme == value, label).clicked()
+                    && theme != value
+                {
+                    theme = value;
+                }
+            }
         });
         if theme != self.settings.theme {
             self.settings.theme = theme;
@@ -712,6 +801,12 @@ impl eframe::App for StatisticalPlayerApp {
         }
 
         let current_theme = ui.ctx().theme();
+        sync_window_title_theme(
+            ui.ctx(),
+            current_theme,
+            &mut self.main_title_theme,
+            &mut self.main_title_theme_resend,
+        );
         let tokens = ThemeTokens::for_theme(current_theme);
         let gutter = ThemeTokens::GUTTER as i8;
         let block_frame = |tokens: ThemeTokens| {
@@ -776,14 +871,22 @@ impl eframe::App for StatisticalPlayerApp {
                         .corner_radius(egui::CornerRadius::same(22))
                         .inner_margin(egui::Margin::symmetric(14, 6))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("search nothing (WIP)")
-                                    .family(egui::FontFamily::Name(
-                                        crate::ui::fonts::GEIST_THIN_ITALIC_FAMILY.into(),
-                                    ))
-                                    .size(15.0)
-                                    .color(tokens.quiet_text),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(icons::icon_text(
+                                    icons::MAGNIFYING_GLASS,
+                                    14.0,
+                                    tokens.quiet_text,
+                                ));
+                                ui.label(
+                                    RichText::new("search nothing (WIP)")
+                                        .family(egui::FontFamily::Name(
+                                            crate::ui::fonts::GEIST_THIN_ITALIC_FAMILY.into(),
+                                        ))
+                                        .size(15.0)
+                                        .color(tokens.quiet_text),
+                                );
+                            });
                         });
                 });
             });
@@ -1013,5 +1116,19 @@ mod tests {
         assert_eq!(builder.maximized, Some(false));
         assert_eq!(builder.fullscreen, Some(false));
         assert_eq!(builder.maximize_button, Some(false));
+    }
+
+    #[test]
+    fn unselected_theme_button_has_a_visible_outline() {
+        for tokens in [ThemeTokens::DARK, ThemeTokens::LIGHT] {
+            let (fill, stroke) = theme_option_colors(tokens, false);
+            assert_eq!(fill, tokens.panel);
+            assert_eq!(stroke, tokens.border);
+            assert_ne!(fill, stroke);
+            let (selected_fill, selected_stroke) = theme_option_colors(tokens, true);
+            assert_eq!(selected_fill, tokens.raised);
+            assert_eq!(selected_stroke, tokens.accent);
+            assert_ne!(selected_fill, fill);
+        }
     }
 }
