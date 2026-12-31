@@ -24,6 +24,10 @@ use crate::library::stats::{PlayEventRequest, StatsWriter, now_unix_ms};
 
 /// Core loop poll interval while playing (used as the base for seek-jump detection).
 const PLAYING_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Largest position step the play counter accepts as listening (at 1x speed).
+/// The audio thread publishes the position about every 100 ms, a bit more on a busy
+/// system, so this needs plenty of margin. Seeks are announced with `on_seek`.
+const MAX_POSITION_STEP: Duration = Duration::from_millis(500);
 
 /// Bytes read from the start of the next queued track to wake a sleeping HDD.
 const PREFETCH_BYTES: usize = 1024 * 1024;
@@ -693,7 +697,7 @@ impl CoreState {
         };
         // Scale the jump guard by playback speed so fast playback (e.g. 2x)
         // never triggers false seek detection.
-        let max_step = PLAYING_POLL_INTERVAL.mul_f64(2.0 * self.speed.max(1.0) as f64);
+        let max_step = MAX_POSITION_STEP.mul_f64(self.speed.max(1.0) as f64);
 
         if let Some(record) = self.play_counter.update(is_playing, position, max_step)
             && let Some(ref stats) = self.stats
