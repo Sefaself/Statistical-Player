@@ -202,10 +202,35 @@ fn main() -> eframe::Result {
             });
             let stats =
                 Settings::data_dir().map(statistical_player::library::stats::StatsWriter::spawn);
-            let player = PlayerCore::spawn_with_stats(audio, wake_ui, stats);
+            #[cfg(target_os = "windows")]
+            let hwnd = media_window_handle(cc);
+            #[cfg(not(target_os = "windows"))]
+            let hwnd: Option<*mut std::ffi::c_void> = None;
+            let player = PlayerCore::spawn_with_media(audio, wake_ui, stats, move |cmd_tx| {
+                statistical_player::platform::media::start(hwnd, cmd_tx)
+            });
             Ok(Box::new(StatisticalPlayerApp::new(cc, settings, player)))
         }),
     )
+}
+
+#[cfg(target_os = "windows")]
+fn media_window_handle(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    match cc.window_handle() {
+        Ok(handle) => match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as *mut std::ffi::c_void),
+            other => {
+                tracing::warn!("Unsupported window handle for OS media controls: {other:?}");
+                None
+            }
+        },
+        Err(err) => {
+            tracing::warn!("Could not read window handle for OS media controls: {err}");
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -9,12 +9,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio::{AudioCommand, AudioEvent, AudioThread};
+use crate::core::media_publisher::MediaPublisher;
 use crate::core::play_counter::PlayCounter;
 use crate::core::session::Session;
-use crate::core::types::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, TrackItem};
+use crate::core::settings::Settings;
+use crate::core::types::{
+    MediaPlaybackState, MediaTrackMetadata, MediaUpdate, PlaybackState, PlayerCommand,
+    PlayerSnapshot, RepeatMode, TrackItem,
+};
 use crate::library::stats::{PlayEventRequest, StatsWriter, now_unix_ms};
 
 /// Core loop poll interval while playing (used as the base for seek-jump detection).
@@ -114,7 +119,27 @@ impl PlayerCore {
         wake_ui: Box<dyn Fn() + Send>,
         stats: Option<StatsWriter>,
     ) -> PlayerHandle {
+        Self::spawn_with_media(audio, wake_ui, stats, |_| None)
+    }
+
+    /// Spawns the player core thread and starts OS media controls.
+    ///
+    /// `start_media` runs once on the calling thread with a clone of the core
+    /// command sender, and returns the channel for metadata/state updates (or
+    /// `None` if media controls are unavailable).
+    pub fn spawn_with_media<F>(
+        audio: AudioThread,
+        wake_ui: Box<dyn Fn() + Send>,
+        stats: Option<StatsWriter>,
+        start_media: F,
+    ) -> PlayerHandle
+    where
+        F: FnOnce(
+            crossbeam_channel::Sender<PlayerCommand>,
+        ) -> Option<crossbeam_channel::Sender<MediaUpdate>>,
+    {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let media_tx = start_media(cmd_tx.clone());
         let initial_snapshot = Arc::new(PlayerSnapshot::default());
         let snapshot_slot = Arc::new(std::sync::Mutex::new(initial_snapshot));
         let slot_for_thread = Arc::clone(&snapshot_slot);
@@ -123,7 +148,7 @@ impl PlayerCore {
         let handle = std::thread::Builder::new()
             .name("player-core".to_string())
             .spawn(move || {
-                run_core_loop(audio, wake_ui, cmd_rx, slot_for_thread, stats);
+                run_core_loop(audio, wake_ui, cmd_rx, slot_for_thread, stats, media_tx);
             })
             .expect("Failed to spawn player core thread");
 
@@ -134,6 +159,46 @@ impl PlayerCore {
             handle: Some(handle),
         }
     }
+}
+
+/// Builds the OS media metadata for `track`, resolving the cached album cover
+/// only once when the track changes.
+fn media_metadata_for_track(track: &TrackItem, duration: Duration) -> MediaTrackMetadata {
+    let cover_path = cover_key_for_track(track).and_then(|key| {
+        let cache_dir = Settings::cache_dir()?;
+        let path = cache_dir.join("art").join(format!("{key}.jpg"));
+        path.is_file().then_some(path)
+    });
+    MediaTrackMetadata {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration: (!duration.is_zero()).then_some(duration),
+        cover_path,
+    }
+}
+
+/// Returns the album cover key from the queue item, falling back to the library
+/// database for tracks loaded without one (for example from opening a folder).
+fn cover_key_for_track(track: &TrackItem) -> Option<String> {
+    if let Some(key) = &track.cover_key {
+        return Some(key.clone());
+    }
+    let db_path = crate::library::db::default_db_path().ok()?;
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = crate::library::db::open_db(db_path.parent()?).ok()?;
+    let path = track.path.to_string_lossy();
+    conn.query_row(
+        "SELECT a.cover_key FROM tracks t
+         JOIN albums a ON a.id = t.album_id
+         WHERE t.path = ?1",
+        [path.as_ref()],
+        |row| row.get(0),
+    )
+    .ok()
+    .flatten()
 }
 
 struct CoreState {
@@ -179,6 +244,12 @@ struct CoreState {
     play_counter: PlayCounter,
     /// Background SQLite writer for play events (never blocks the core loop).
     stats: Option<StatsWriter>,
+    /// Metadata for the current track, cached so the core loop does no disk I/O.
+    media_metadata: Option<MediaTrackMetadata>,
+    /// Change detection and position throttle for OS media controls.
+    media_publisher: MediaPublisher,
+    /// Channel to the media-controls worker thread, if OS controls started.
+    media_tx: Option<crossbeam_channel::Sender<MediaUpdate>>,
 }
 
 impl CoreState {
@@ -188,6 +259,7 @@ impl CoreState {
         cmd_rx: crossbeam_channel::Receiver<PlayerCommand>,
         snapshot_slot: Arc<std::sync::Mutex<Arc<PlayerSnapshot>>>,
         stats: Option<StatsWriter>,
+        media_tx: Option<crossbeam_channel::Sender<MediaUpdate>>,
     ) -> Self {
         Self {
             audio,
@@ -217,6 +289,9 @@ impl CoreState {
             session_dirty: false,
             play_counter: PlayCounter::new(),
             stats,
+            media_metadata: None,
+            media_publisher: MediaPublisher::default(),
+            media_tx,
         }
     }
 
@@ -254,9 +329,12 @@ impl CoreState {
         self.restored_needs_load = false;
         self.position_valid = false;
 
+        let media_metadata =
+            media_metadata_for_track(&self.queue[index], self.queue[index].duration);
         let track = &self.queue[index];
         self.format_line = format!("{} • {}", track.artist, track.title);
         self.current_duration = track.duration;
+        self.media_metadata = Some(media_metadata);
         self.play_counter
             .start_session(track.path.clone(), track.duration);
 
@@ -413,6 +491,7 @@ impl CoreState {
                 } else {
                     self.current_index = None;
                     self.state = PlaybackState::Stopped;
+                    self.media_metadata = None;
                     self.play_counter.clear();
                     let _ = self.audio.send(AudioCommand::Stop);
                     self.session_dirty = true;
@@ -432,6 +511,7 @@ impl CoreState {
                     self.state = PlaybackState::Stopped;
                     self.restored_needs_load = false;
                     self.position_valid = false;
+                    self.media_metadata = None;
                     self.play_counter.clear();
                     let _ = self.audio.send(AudioCommand::Stop);
                 } else {
@@ -444,9 +524,12 @@ impl CoreState {
                     // does not drain the start of the track while sitting idle.
                     self.restored_needs_load = true;
 
+                    let media_metadata =
+                        media_metadata_for_track(&self.queue[idx], self.queue[idx].duration);
                     let track = &self.queue[idx];
                     self.format_line = format!("{} • {}", track.artist, track.title);
                     self.current_duration = track.duration;
+                    self.media_metadata = Some(media_metadata);
                     self.play_counter.clear();
                     let _ = self.audio.send(AudioCommand::Stop);
                 }
@@ -502,6 +585,10 @@ impl CoreState {
                         if let Some(dur) = metadata.duration {
                             self.current_duration = dur;
                             self.play_counter.set_duration(dur);
+                        }
+                        if let Some(media_metadata) = self.media_metadata.as_mut() {
+                            media_metadata.duration =
+                                (!self.current_duration.is_zero()).then_some(self.current_duration);
                         }
                         if self.state == PlaybackState::Loading {
                             self.state = PlaybackState::Playing;
@@ -690,6 +777,46 @@ impl CoreState {
             }
         }
     }
+
+    fn publish_media(&mut self, now: Instant) {
+        let Some(tx) = self.media_tx.clone() else {
+            return;
+        };
+        let position = if matches!(self.state, PlaybackState::Stopped | PlaybackState::Loading)
+            || !self.position_valid
+        {
+            Duration::ZERO
+        } else {
+            self.audio.status().position()
+        };
+        let state = if self.state == PlaybackState::Playing
+            && !self
+                .audio
+                .status()
+                .shared()
+                .output_enabled
+                .load(Ordering::Relaxed)
+        {
+            MediaPlaybackState::Stopped
+        } else {
+            match self.state {
+                PlaybackState::Stopped | PlaybackState::Loading => MediaPlaybackState::Stopped,
+                PlaybackState::Paused => MediaPlaybackState::Paused,
+                PlaybackState::Playing => MediaPlaybackState::Playing,
+            }
+        };
+
+        let updates =
+            self.media_publisher
+                .updates(now, self.media_metadata.as_ref(), state, position);
+        for update in updates {
+            if tx.send(update).is_err() {
+                tracing::warn!("OS media controls stopped accepting updates; disabling them");
+                self.media_tx = None;
+                break;
+            }
+        }
+    }
 }
 
 /// How the current snapshot differs from the last one that was published.
@@ -781,11 +908,13 @@ fn run_core_loop(
     cmd_rx: crossbeam_channel::Receiver<PlayerCommand>,
     snapshot_slot: Arc<std::sync::Mutex<Arc<PlayerSnapshot>>>,
     stats: Option<StatsWriter>,
+    media_tx: Option<crossbeam_channel::Sender<MediaUpdate>>,
 ) {
-    let mut state = CoreState::new(audio, wake_ui, cmd_rx, snapshot_slot, stats);
+    let mut state = CoreState::new(audio, wake_ui, cmd_rx, snapshot_slot, stats, media_tx);
 
     // Initial snapshot publish
     state.publish_snapshot();
+    state.publish_media(Instant::now());
 
     loop {
         let timeout = if state.state == PlaybackState::Playing {
@@ -814,6 +943,7 @@ fn run_core_loop(
         state.check_track_ended();
         state.process_stats_updates();
         state.publish_snapshot();
+        state.publish_media(Instant::now());
     }
 }
 
@@ -899,7 +1029,14 @@ mod tests {
         audio.status().set_position(Duration::from_secs(42));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let slot = Arc::new(std::sync::Mutex::new(Arc::new(PlayerSnapshot::default())));
-        let mut core = CoreState::new(audio, Box::new(|| {}), cmd_rx, Arc::clone(&slot), None);
+        let mut core = CoreState::new(
+            audio,
+            Box::new(|| {}),
+            cmd_rx,
+            Arc::clone(&slot),
+            None,
+            None,
+        );
         core.queue = vec![
             TrackItem::simple(1, PathBuf::from("/fake/old.flac")),
             TrackItem::simple(2, PathBuf::from("/fake/new.flac")),
@@ -961,6 +1098,66 @@ mod tests {
         assert_eq!(snap.current_index, Some(1));
         assert_eq!(snap.state, PlaybackState::Paused);
         assert_eq!(snap.position, Duration::ZERO);
+    }
+
+    #[test]
+    fn core_publishes_media_metadata_state_and_paused_seek() {
+        let (audio, _null_sink) = AudioThread::spawn_null(48_000).expect("spawn null audio");
+        audio.status().set_position(Duration::from_secs(12));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let slot = Arc::new(std::sync::Mutex::new(Arc::new(PlayerSnapshot::default())));
+        let (media_tx, media_rx) = crossbeam_channel::unbounded();
+        let mut core = CoreState::new(audio, Box::new(|| {}), cmd_rx, slot, None, Some(media_tx));
+
+        let mut track = TrackItem::simple(1, PathBuf::from("/fake/song.flac"));
+        track.title = "Song".to_string();
+        track.artist = "Artist".to_string();
+        track.album = "Album".to_string();
+        track.duration = Duration::from_secs(180);
+        track.cover_key = Some("missing-key".to_string());
+        core.queue = vec![track];
+        core.current_index = Some(0);
+        core.current_duration = Duration::from_secs(180);
+        core.media_metadata = Some(media_metadata_for_track(
+            &core.queue[0],
+            Duration::from_secs(180),
+        ));
+        core.state = PlaybackState::Paused;
+        core.position_valid = true;
+
+        let now = Instant::now();
+        core.publish_media(now);
+        let updates: Vec<MediaUpdate> = media_rx.try_iter().collect();
+        assert_eq!(updates.len(), 2);
+        match &updates[0] {
+            MediaUpdate::Metadata(metadata) => {
+                assert_eq!(metadata.title, "Song");
+                assert_eq!(metadata.artist, "Artist");
+                assert_eq!(metadata.album, "Album");
+                assert_eq!(metadata.duration, Some(Duration::from_secs(180)));
+                assert!(metadata.cover_path.is_none());
+            }
+            other => panic!("expected metadata, got {other:?}"),
+        }
+        assert_eq!(
+            updates[1],
+            MediaUpdate::Playback {
+                state: MediaPlaybackState::Paused,
+                position: Duration::from_secs(12),
+            }
+        );
+
+        core.publish_media(now);
+        assert!(media_rx.try_iter().next().is_none());
+
+        core.audio.status().set_position(Duration::from_secs(60));
+        core.publish_media(now + Duration::from_millis(100));
+        assert_eq!(
+            media_rx.try_iter().collect::<Vec<_>>(),
+            vec![MediaUpdate::Position(Duration::from_secs(60))]
+        );
+
+        drop(cmd_tx);
     }
 
     #[test]
@@ -1055,6 +1252,7 @@ mod tests {
             cmd_rx,
             Arc::clone(&slot),
             Some(stats),
+            None,
         );
 
         // id = 0 mimics an open-folder track not loaded through the library query.
