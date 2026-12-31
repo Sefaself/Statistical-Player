@@ -7,6 +7,7 @@ pub mod db;
 pub mod loader;
 pub mod query;
 pub mod scanner;
+pub mod stats;
 pub mod store;
 pub mod waveform_store;
 

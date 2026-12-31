@@ -12,8 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::audio::{AudioCommand, AudioEvent, AudioThread};
+use crate::core::play_counter::PlayCounter;
 use crate::core::session::Session;
 use crate::core::types::{PlaybackState, PlayerCommand, PlayerSnapshot, RepeatMode, TrackItem};
+use crate::library::stats::{PlayEventRequest, StatsWriter, now_unix_ms};
+
+/// Core loop poll interval while playing (used as the base for seek-jump detection).
+const PLAYING_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Bytes read from the start of the next queued track to wake a sleeping HDD.
 const PREFETCH_BYTES: usize = 1024 * 1024;
@@ -99,6 +104,16 @@ impl PlayerCore {
     ///
     /// Takes ownership of `audio` and calls `wake_ui` whenever a new snapshot is published.
     pub fn spawn(audio: AudioThread, wake_ui: Box<dyn Fn() + Send>) -> PlayerHandle {
+        Self::spawn_with_stats(audio, wake_ui, None)
+    }
+
+    /// Spawns the player core thread with an optional background [`StatsWriter`]
+    /// for non-blocking play-count persistence and live queue updates.
+    pub fn spawn_with_stats(
+        audio: AudioThread,
+        wake_ui: Box<dyn Fn() + Send>,
+        stats: Option<StatsWriter>,
+    ) -> PlayerHandle {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let initial_snapshot = Arc::new(PlayerSnapshot::default());
         let snapshot_slot = Arc::new(std::sync::Mutex::new(initial_snapshot));
@@ -108,7 +123,7 @@ impl PlayerCore {
         let handle = std::thread::Builder::new()
             .name("player-core".to_string())
             .spawn(move || {
-                run_core_loop(audio, wake_ui, cmd_rx, slot_for_thread);
+                run_core_loop(audio, wake_ui, cmd_rx, slot_for_thread, stats);
             })
             .expect("Failed to spawn player core thread");
 
@@ -160,6 +175,10 @@ struct CoreState {
     restored_needs_load: bool,
     /// Whether the current session state has unsaved changes since startup/last save.
     session_dirty: bool,
+    /// Tracks source-time listening for the 50% play-counting rule.
+    play_counter: PlayCounter,
+    /// Background SQLite writer for play events (never blocks the core loop).
+    stats: Option<StatsWriter>,
 }
 
 impl CoreState {
@@ -168,6 +187,7 @@ impl CoreState {
         wake_ui: Box<dyn Fn() + Send>,
         cmd_rx: crossbeam_channel::Receiver<PlayerCommand>,
         snapshot_slot: Arc<std::sync::Mutex<Arc<PlayerSnapshot>>>,
+        stats: Option<StatsWriter>,
     ) -> Self {
         Self {
             audio,
@@ -195,6 +215,8 @@ impl CoreState {
             restored_needs_load: false,
             position_valid: false,
             session_dirty: false,
+            play_counter: PlayCounter::new(),
+            stats,
         }
     }
 
@@ -235,6 +257,8 @@ impl CoreState {
         let track = &self.queue[index];
         self.format_line = format!("{} • {}", track.artist, track.title);
         self.current_duration = track.duration;
+        self.play_counter
+            .start_session(track.path.clone(), track.duration);
 
         let _ = self.audio.send(AudioCommand::Load {
             path: track.path.clone(),
@@ -292,6 +316,7 @@ impl CoreState {
                 if self.state == PlaybackState::Playing || self.state == PlaybackState::Loading {
                     let _ = self.audio.send(AudioCommand::Pause);
                     self.state = PlaybackState::Paused;
+                    self.play_counter.on_pause();
                     self.session_dirty = true;
                     self.save_session_now();
                 }
@@ -300,6 +325,7 @@ impl CoreState {
                 if self.state == PlaybackState::Playing {
                     let _ = self.audio.send(AudioCommand::Pause);
                     self.state = PlaybackState::Paused;
+                    self.play_counter.on_pause();
                     self.session_dirty = true;
                     self.save_session_now();
                 } else {
@@ -312,6 +338,7 @@ impl CoreState {
                 self.is_auto_advancing = false;
                 self.consecutive_failures = 0;
                 self.restored_needs_load = false;
+                self.play_counter.clear();
                 self.session_dirty = true;
                 self.save_session_now();
             }
@@ -336,6 +363,7 @@ impl CoreState {
                 if !self.queue.is_empty() {
                     let pos = self.audio.status().position();
                     if pos > Duration::from_secs(3) {
+                        self.play_counter.on_seek();
                         let _ = self.audio.send(AudioCommand::Seek(Duration::ZERO));
                     } else if let Some(idx) = self.current_index {
                         if idx > 0 {
@@ -345,6 +373,7 @@ impl CoreState {
                             self.consecutive_failures = 0;
                             self.load_track(self.queue.len() - 1, true, false);
                         } else {
+                            self.play_counter.on_seek();
                             let _ = self.audio.send(AudioCommand::Seek(Duration::ZERO));
                         }
                     }
@@ -356,12 +385,17 @@ impl CoreState {
                         self.load_track(idx, true, false);
                     }
                 } else {
+                    if let Some(track) = self.current_index.and_then(|i| self.queue.get(i)) {
+                        self.play_counter
+                            .start_session(track.path.clone(), self.current_duration);
+                    }
                     let _ = self.audio.send(AudioCommand::Seek(Duration::ZERO));
                     let _ = self.audio.send(AudioCommand::Play);
                     self.state = PlaybackState::Playing;
                 }
             }
             PlayerCommand::Seek(target) => {
+                self.play_counter.on_seek();
                 let _ = self.audio.send(AudioCommand::Seek(target));
             }
             PlayerCommand::SetVolume(vol) => {
@@ -379,6 +413,7 @@ impl CoreState {
                 } else {
                     self.current_index = None;
                     self.state = PlaybackState::Stopped;
+                    self.play_counter.clear();
                     let _ = self.audio.send(AudioCommand::Stop);
                     self.session_dirty = true;
                     self.save_session_now();
@@ -397,6 +432,7 @@ impl CoreState {
                     self.state = PlaybackState::Stopped;
                     self.restored_needs_load = false;
                     self.position_valid = false;
+                    self.play_counter.clear();
                     let _ = self.audio.send(AudioCommand::Stop);
                 } else {
                     let idx = current_index.filter(|&i| i < self.queue.len()).unwrap_or(0);
@@ -411,6 +447,7 @@ impl CoreState {
                     let track = &self.queue[idx];
                     self.format_line = format!("{} • {}", track.artist, track.title);
                     self.current_duration = track.duration;
+                    self.play_counter.clear();
                     let _ = self.audio.send(AudioCommand::Stop);
                 }
                 self.session_dirty = false;
@@ -464,6 +501,7 @@ impl CoreState {
                         self.format_line = metadata.format_line();
                         if let Some(dur) = metadata.duration {
                             self.current_duration = dur;
+                            self.play_counter.set_duration(dur);
                         }
                         if self.state == PlaybackState::Loading {
                             self.state = PlaybackState::Playing;
@@ -543,9 +581,53 @@ impl CoreState {
                         self.load_track(next_idx, true, true);
                     } else {
                         self.state = PlaybackState::Stopped;
+                        self.play_counter.clear();
                         let _ = self.audio.send(AudioCommand::Stop);
                         self.status_message = Some("Queue finished".to_string());
                     }
+                }
+            }
+        }
+    }
+
+    fn update_play_counter(&mut self) {
+        let is_playing = self.state == PlaybackState::Playing
+            && self.position_valid
+            && self
+                .audio
+                .status()
+                .shared()
+                .output_enabled
+                .load(Ordering::Relaxed);
+        let position = if is_playing {
+            self.audio.status().position()
+        } else {
+            Duration::ZERO
+        };
+        // Scale the jump guard by playback speed so fast playback (e.g. 2x)
+        // never triggers false seek detection.
+        let max_step = PLAYING_POLL_INTERVAL.mul_f64(2.0 * self.speed.max(1.0) as f64);
+
+        if let Some(record) = self.play_counter.update(is_playing, position, max_step)
+            && let Some(ref stats) = self.stats
+        {
+            stats.record(PlayEventRequest {
+                path: record.path,
+                played_at_ms: now_unix_ms(),
+                listened_ms: record.listened.as_millis().min(i64::MAX as u128) as i64,
+                duration_ms: record.duration.as_millis().min(i64::MAX as u128) as i64,
+            });
+        }
+    }
+
+    fn process_stats_updates(&mut self) {
+        let Some(ref stats) = self.stats else {
+            return;
+        };
+        while let Some(updated) = stats.try_recv_update() {
+            for track in &mut self.queue {
+                if track.path == updated.path {
+                    track.play_count = updated.play_count;
                 }
             }
         }
@@ -698,15 +780,16 @@ fn run_core_loop(
     wake_ui: Box<dyn Fn() + Send>,
     cmd_rx: crossbeam_channel::Receiver<PlayerCommand>,
     snapshot_slot: Arc<std::sync::Mutex<Arc<PlayerSnapshot>>>,
+    stats: Option<StatsWriter>,
 ) {
-    let mut state = CoreState::new(audio, wake_ui, cmd_rx, snapshot_slot);
+    let mut state = CoreState::new(audio, wake_ui, cmd_rx, snapshot_slot, stats);
 
     // Initial snapshot publish
     state.publish_snapshot();
 
     loop {
         let timeout = if state.state == PlaybackState::Playing {
-            Duration::from_millis(50)
+            PLAYING_POLL_INTERVAL
         } else {
             Duration::from_millis(250)
         };
@@ -727,7 +810,9 @@ fn run_core_loop(
         }
 
         state.process_audio_events();
+        state.update_play_counter();
         state.check_track_ended();
+        state.process_stats_updates();
         state.publish_snapshot();
     }
 }
@@ -814,7 +899,7 @@ mod tests {
         audio.status().set_position(Duration::from_secs(42));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let slot = Arc::new(std::sync::Mutex::new(Arc::new(PlayerSnapshot::default())));
-        let mut core = CoreState::new(audio, Box::new(|| {}), cmd_rx, Arc::clone(&slot));
+        let mut core = CoreState::new(audio, Box::new(|| {}), cmd_rx, Arc::clone(&slot), None);
         core.queue = vec![
             TrackItem::simple(1, PathBuf::from("/fake/old.flac")),
             TrackItem::simple(2, PathBuf::from("/fake/new.flac")),
@@ -918,6 +1003,122 @@ mod tests {
         assert_eq!(loaded.coverflow_album_id, Some(99));
         assert_eq!(loaded.queue_scroll_offset, 240.0);
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn core_play_counting_matches_by_path_and_updates_queue_live() {
+        use crate::library::db::open_db;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "statistical_player_core_play_count_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let track_path = PathBuf::from("/music/album/open_folder_song.flac");
+        {
+            let conn = open_db(&temp_dir).unwrap();
+            conn.execute("INSERT INTO roots (path) VALUES ('/music')", [])
+                .unwrap();
+            let root_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO albums (root_id, path, title, track_count, duration_ms, added_at)
+                 VALUES (?1, '/music/album', 'Album', 1, 1000, 0)",
+                [root_id],
+            )
+            .unwrap();
+            let album_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO tracks (
+                    album_id, album_index, path, file_size, mtime_ms,
+                    title, artist, duration_ms, codec, sample_rate, channels, added_at
+                 ) VALUES (?1, 0, ?2, 100, 1, 'Song', 'Artist', 1000, 'FLAC', 44100, 2, 0)",
+                rusqlite::params![album_id, track_path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+
+        let (audio, _null_sink) = AudioThread::spawn_null(48_000).expect("spawn null audio");
+        audio
+            .status()
+            .shared()
+            .output_enabled
+            .store(true, Ordering::Relaxed);
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let slot = Arc::new(std::sync::Mutex::new(Arc::new(PlayerSnapshot::default())));
+        let stats = StatsWriter::spawn(temp_dir.clone());
+        let mut core = CoreState::new(
+            audio,
+            Box::new(|| {}),
+            cmd_rx,
+            Arc::clone(&slot),
+            Some(stats),
+        );
+
+        // id = 0 mimics an open-folder track not loaded through the library query.
+        let mut track = TrackItem::simple(0, track_path.clone());
+        track.duration = Duration::from_millis(1000);
+        core.queue = vec![track];
+        core.current_index = Some(0);
+        core.current_duration = Duration::from_millis(1000);
+        core.state = PlaybackState::Playing;
+        core.position_valid = true;
+        core.play_counter
+            .start_session(track_path.clone(), Duration::from_millis(1000));
+
+        // Seek to 900ms must add nothing.
+        core.handle_command(PlayerCommand::Seek(Duration::from_millis(900)));
+        core.audio.status().set_position(Duration::from_millis(900));
+        core.update_play_counter();
+        assert!(!core.play_counter.is_counted());
+        assert_eq!(core.play_counter.listened(), Duration::ZERO);
+
+        // Pause must not add anything.
+        core.handle_command(PlayerCommand::Pause);
+        core.audio.status().set_position(Duration::from_millis(950));
+        core.update_play_counter();
+        assert_eq!(core.play_counter.listened(), Duration::ZERO);
+
+        // Restart starts a fresh session from 0; advance in 50ms source steps to 500ms.
+        core.handle_command(PlayerCommand::Restart);
+        core.position_valid = true;
+        core.audio
+            .status()
+            .shared()
+            .output_enabled
+            .store(true, Ordering::Relaxed);
+        for ms in (50..=500).step_by(50) {
+            core.audio.status().set_position(Duration::from_millis(ms));
+            core.update_play_counter();
+        }
+        assert!(core.play_counter.is_counted());
+
+        // Wait for the background SQLite writer to commit and update the queue snapshot.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while core.queue[0].play_count != 1 && Instant::now() < deadline {
+            core.process_stats_updates();
+            core.publish_snapshot();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let snap = Arc::clone(&*slot.lock().unwrap());
+        assert_eq!(snap.queue[0].play_count, 1);
+
+        // Drop stats writer and check DB row persisted.
+        core.stats.take();
+        let conn = open_db(&temp_dir).unwrap();
+        let (play_count, event_count): (i64, i64) = (
+            conn.query_row("SELECT play_count FROM track_stats", [], |r| r.get(0))
+                .unwrap(),
+            conn.query_row("SELECT COUNT(*) FROM play_events", [], |r| r.get(0))
+                .unwrap(),
+        );
+        assert_eq!(play_count, 1);
+        assert_eq!(event_count, 1);
+
+        drop(cmd_tx);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -200,7 +200,9 @@ fn main() -> eframe::Result {
             let wake_ui = Box::new(move || {
                 ctx.request_repaint();
             });
-            let player = PlayerCore::spawn(audio, wake_ui);
+            let stats =
+                Settings::data_dir().map(statistical_player::library::stats::StatsWriter::spawn);
+            let player = PlayerCore::spawn_with_stats(audio, wake_ui, stats);
             Ok(Box::new(StatisticalPlayerApp::new(cc, settings, player)))
         }),
     )

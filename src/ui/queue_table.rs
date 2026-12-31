@@ -14,7 +14,7 @@ const MANUAL_SCROLL_GUARD: Duration = Duration::from_secs(5);
 const SCROLL_EPSILON: f32 = 0.5;
 const MIN_FLEX_COL_WIDTH: f32 = 48.0;
 const DEFAULT_TITLE_FRACTION: f32 = 0.5;
-const FIXED_COLUMNS_WIDTH: f32 = 24.0 + 32.0 + 42.0 + 54.0;
+const FIXED_COLUMNS_WIDTH: f32 = 24.0 + 32.0 + 42.0 + 54.0 + 44.0;
 
 /// Persistent scroll and column split state for the queue table across frames.
 #[derive(Default)]
@@ -35,7 +35,7 @@ fn split_flex_columns(
     item_spacing_x: f32,
     title_fraction: f32,
 ) -> (f32, f32) {
-    let spacing = item_spacing_x * 5.0; // 5 gaps between 6 columns
+    let spacing = item_spacing_x * 6.0; // 6 gaps between 7 columns
     let flex_total =
         (available_width - FIXED_COLUMNS_WIDTH - spacing).max(MIN_FLEX_COL_WIDTH * 2.0);
     let min_fraction = MIN_FLEX_COL_WIDTH / flex_total;
@@ -127,7 +127,8 @@ pub fn show_queue_table(
         .column(Column::exact(title_w).clip(true)) // Title
         .column(Column::exact(artist_w).clip(true)) // Artist
         .column(Column::exact(42.0)) // Year
-        .column(Column::exact(54.0)); // Length
+        .column(Column::exact(54.0)) // Length
+        .column(Column::exact(44.0)); // Plays
     if width_changed {
         // Recompute columns from the new width instead of keeping stale widths
         // from before the window was resized.
@@ -194,6 +195,11 @@ pub fn show_queue_table(
                     );
                 });
             });
+            header.col(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("plays").strong().color(tokens.secondary_text));
+                });
+            });
         })
         .body(|body| {
             body.rows(ROW_HEIGHT, tracks.len(), |mut row| {
@@ -240,6 +246,16 @@ pub fn show_queue_table(
                 row.col(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(format_length(track.duration)).color(sub_color));
+                    });
+                });
+                row.col(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let plays_str = if track.play_count > 0 {
+                            track.play_count.to_string()
+                        } else {
+                            String::new()
+                        };
+                        ui.label(RichText::new(plays_str).color(sub_color));
                     });
                 });
 
@@ -311,7 +327,7 @@ mod tests {
     fn split_flex_columns_never_overflows_or_collapses() {
         let available = 440.0;
         let spacing_x = 8.0;
-        let expected_total = available - FIXED_COLUMNS_WIDTH - spacing_x * 5.0;
+        let expected_total = available - FIXED_COLUMNS_WIDTH - spacing_x * 6.0;
 
         for fraction in [-1.0, 0.0, 0.25, 0.5, 0.75, 1.0, 2.0] {
             let (title_w, artist_w) = split_flex_columns(available, spacing_x, fraction);
