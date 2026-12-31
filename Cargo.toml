@@ -17,11 +17,13 @@ egui = "0.37.0"
 egui_extras = "0.37.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.25.4"
+raw-window-handle = "0.6.2"
 rfd = "0.17"
 rtrb = "0.4.0"
 rubato = "5.0.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 symphonia = { version = "0.6.1", features = ["aac", "mp3", "flac", "pcm", "vorbis", "alac", "isomp4"] }
 thiserror = "2.0.21"
 toml = "1.1.8"

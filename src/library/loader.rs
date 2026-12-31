@@ -157,6 +157,7 @@ pub(crate) fn read_track_tags(path: &Path) -> Result<ScannedTrackTags, ()> {
             bit_depth,
             channels,
             bitrate_kbps,
+            cover_key: None,
         },
         album_artist,
         raw_album,
