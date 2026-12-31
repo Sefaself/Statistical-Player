@@ -91,9 +91,10 @@ pub fn load_album_tracks(conn: &Connection, album_id: i64) -> rusqlite::Result<V
     let mut stmt = conn.prepare(
         "SELECT t.id, t.path, t.track_no, t.disc_no, t.title, t.artist, t.album,
                 t.year, t.duration_ms, COALESCE(ts.play_count, 0), t.codec,
-                t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps
+                t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps, a.cover_key
          FROM tracks t
          LEFT JOIN track_stats ts ON ts.track_id = t.id
+         LEFT JOIN albums a ON a.id = t.album_id
          WHERE t.album_id = ?1 AND t.missing = 0
          ORDER BY t.album_index ASC",
     )?;
@@ -123,6 +124,7 @@ pub fn load_album_tracks(conn: &Connection, album_id: i64) -> rusqlite::Result<V
                 bit_depth: row.get(12)?,
                 channels: channels.clamp(0, u16::MAX as i64) as u16,
                 bitrate_kbps: row.get(14)?,
+                cover_key: row.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -153,9 +155,10 @@ pub fn load_tracks_by_paths(
         let sql = format!(
             "SELECT t.id, t.path, t.track_no, t.disc_no, t.title, t.artist, t.album,
                     t.year, t.duration_ms, COALESCE(ts.play_count, 0), t.codec,
-                    t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps
+                    t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps, a.cover_key
              FROM tracks t
              LEFT JOIN track_stats ts ON ts.track_id = t.id
+             LEFT JOIN albums a ON a.id = t.album_id
              WHERE t.missing = 0 AND t.path IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -175,9 +178,10 @@ pub fn load_tracks_by_paths(
             let utf8_sql = format!(
                 "SELECT t.id, t.path, t.track_no, t.disc_no, t.title, t.artist, t.album,
                         t.year, t.duration_ms, COALESCE(ts.play_count, 0), t.codec,
-                        t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps
+                        t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps, a.cover_key
                  FROM tracks t
                  LEFT JOIN track_stats ts ON ts.track_id = t.id
+                 LEFT JOIN albums a ON a.id = t.album_id
                  WHERE t.missing = 0 AND t.path IN ({utf8_placeholders})"
             );
             let mut utf8_stmt = conn.prepare(&utf8_sql)?;
@@ -223,6 +227,7 @@ fn row_to_track_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackItem> {
         bit_depth: row.get(12)?,
         channels: channels.clamp(0, u16::MAX as i64) as u16,
         bitrate_kbps: row.get(14)?,
+        cover_key: row.get(15)?,
     })
 }
 
@@ -715,6 +720,7 @@ mod tests {
                 bit_depth: Some(16),
                 channels: 2,
                 bitrate_kbps: Some(950),
+                cover_key: None,
             }
         );
     }

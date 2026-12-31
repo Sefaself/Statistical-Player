@@ -88,6 +88,8 @@ pub struct TrackItem {
     pub bit_depth: Option<u32>,
     pub channels: u16,
     pub bitrate_kbps: Option<u32>,
+    /// Cached thumbnail key from the track's album row, when known.
+    pub cover_key: Option<String>,
 }
 
 impl TrackItem {
@@ -114,8 +116,38 @@ impl TrackItem {
             bit_depth: None,
             channels: 2,
             bitrate_kbps: None,
+            cover_key: None,
         }
     }
+}
+
+/// Playback state published to the operating system's media controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPlaybackState {
+    Stopped,
+    Paused,
+    Playing,
+}
+
+/// Track metadata sent from the core thread to the OS media controls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrackMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: Option<Duration>,
+    pub cover_path: Option<PathBuf>,
+}
+
+/// Updates sent from the core thread to the platform media-controls thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaUpdate {
+    Metadata(MediaTrackMetadata),
+    Playback {
+        state: MediaPlaybackState,
+        position: Duration,
+    },
+    Position(Duration),
 }
 
 /// Snapshot published from the player core thread to the UI thread.
