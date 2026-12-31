@@ -85,6 +85,12 @@ impl PlayerHandle {
         self.cmd_tx.send(cmd)
     }
 
+    /// Returns a cloned sender so platform integrations (e.g. tray menus) can
+    /// forward playback commands directly to the core thread.
+    pub fn command_sender(&self) -> crossbeam_channel::Sender<PlayerCommand> {
+        self.cmd_tx.clone()
+    }
+
     /// Reads the latest atomic snapshot of player state.
     pub fn snapshot(&self) -> Arc<PlayerSnapshot> {
         Arc::clone(&*self.snapshot_slot.lock().unwrap())

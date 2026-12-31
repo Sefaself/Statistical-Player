@@ -30,6 +30,8 @@ This file records key technical choices, library additions, and justifications a
 | `image` | Cover art decoding, center-crop, 384 px resize, and JPEG encoding (`jpeg`, `png`, `webp` features only) | `std` has no image codec or resizing support | Standard pure-Rust image crate; minimal features avoid unused codec bloat | Phase 2 |
 | `souvlaki` | OS media keys and media-control widgets (Windows SMTC, macOS Now Playing, Linux MPRIS) | One API for all three platforms; roadmap specifies it | `0.9.3` with `default-features = false, features = ["use_zbus"]` so Linux uses the pure-Rust zbus MPRIS backend instead of native libdbus | Media keys |
 | `raw-window-handle` | Reading the eframe window's Win32 `HWND` for souvlaki | winit/eframe already use `0.6.2` transitively, but extracting the handle requires a direct dependency on the same trait version | `0.6.2`, matching eframe; used only on Windows | Media keys |
+| `tray-icon` | Windows system tray icon and context menu (`0.29.0`, `default-features = false`, Windows target only) | std has no system tray API; pinned to Windows target so Linux uses `ksni` without GTK/libappindicator | Actively maintained tray crate; re-exports `muda` `0.22.3` for menus | Tray |
+| `ksni` | Linux StatusNotifierItem tray icon (`0.4.0`, `default-features = false`, `blocking`, `zruntime`, Linux target only) | GNOME/KDE tray over D-Bus without GTK; disabling default features avoids pulling in `tokio` | Actively maintained SNI crate; `blocking` + `zruntime` matches the non-tokio architecture | Tray |
 
 ## Architecture Decisions
 
