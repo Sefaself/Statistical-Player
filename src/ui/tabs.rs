@@ -555,8 +555,9 @@ fn show_info_tab(
                 (played.as_str(), 13.0, proportional, tokens.secondary_text),
             ];
 
+            const MAX_TEXT_SCALE: f32 = 1.5;
             let mut lo = 0.5_f32;
-            let mut hi = 12.0_f32;
+            let mut hi = MAX_TEXT_SCALE;
             for _ in 0..10 {
                 let mid = (lo + hi) * 0.5;
                 if info_text_block_height(ui, &lines, text_w, mid, 4.0) <= content_h {
