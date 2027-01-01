@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{
-    Align, Align2, ColorImage, CornerRadius, FontFamily, FontId, Label, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Label, Layout, Margin,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    text::{LayoutJob, TextFormat},
 };
 use time::{OffsetDateTime, UtcOffset};
 
@@ -407,7 +408,7 @@ pub fn show_tabs_block(
     const PANE_MARGIN: f32 = 2.0;
     let pane_h = (remaining_h - PANE_MARGIN * 2.0).max(0.0);
     egui::Frame::new()
-        .fill(tokens.window_background)
+        .fill(tokens.panel)
         .corner_radius(CornerRadius::same(ThemeTokens::INNER_RADIUS))
         .stroke(Stroke::new(1.0, tokens.border))
         .inner_margin(Margin::same(PANE_MARGIN as i8))
@@ -426,6 +427,45 @@ pub fn show_tabs_block(
         });
 }
 
+fn info_line_job(
+    text: &str,
+    size: f32,
+    family: FontFamily,
+    color: Color32,
+    wrap_width: f32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(size, family),
+            color,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+fn info_text_block_height(
+    ui: &Ui,
+    lines: &[(&str, f32, FontFamily, Color32)],
+    wrap_width: f32,
+    scale: f32,
+    gap: f32,
+) -> f32 {
+    let mut height = 0.0;
+    for (index, (text, base_size, family, color)) in lines.iter().enumerate() {
+        let job = info_line_job(text, base_size * scale, family.clone(), *color, wrap_width);
+        height += ui.painter().layout_job(job).size().y;
+        if index + 1 < lines.len() {
+            height += gap * scale;
+        }
+    }
+    height
+}
+
 fn show_info_tab(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
@@ -433,90 +473,125 @@ fn show_info_tab(
     pane_h: f32,
     tokens: ThemeTokens,
 ) {
-    let Some(track) = info_track(snapshot) else {
-        ui.label(
-            RichText::new("nothing playing")
-                .size(VALUE_FONT_SIZE)
-                .color(tokens.quiet_text),
-        );
-        return;
-    };
+    const MARGIN: f32 = 12.0;
+    const GAP: f32 = 8.0;
+    egui::Frame::new()
+        .inner_margin(Margin::same(MARGIN as i8))
+        .show(ui, |ui| {
+            let Some(track) = info_track(snapshot) else {
+                ui.label(
+                    RichText::new("nothing playing")
+                        .size(VALUE_FONT_SIZE)
+                        .color(tokens.quiet_text),
+                );
+                return;
+            };
 
-    let avail_w = ui.available_width();
-    let cover_size = (pane_h - 4.0)
-        .clamp(64.0, 200.0)
-        .min((avail_w * 0.45).max(32.0));
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(cover_size), Sense::hover());
-        if let Some(texture) = &info.cover_texture {
-            egui::Image::new(texture)
-                .corner_radius(CornerRadius::same(10))
-                .paint_at(ui, rect);
-        } else {
-            let painter = ui.painter();
-            let corner = CornerRadius::same(10);
-            painter.rect_filled(rect, corner, tokens.inset);
-            painter.rect_stroke(
-                rect,
-                corner,
-                Stroke::new(1.0, tokens.border),
-                StrokeKind::Inside,
+            let content_w = ui.available_width().max(0.0);
+            let content_h = (pane_h - MARGIN * 2.0).max(0.0);
+            let min_text_w = (content_w * 0.32).clamp(160.0, 420.0);
+            let max_cover_w = (content_w - GAP - min_text_w).max(0.0);
+            let cover_size = content_h.min(max_cover_w);
+            let text_w = (content_w - cover_size - GAP).max(0.0);
+
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(cover_size), Sense::hover());
+            if let Some(texture) = &info.cover_texture {
+                egui::Image::new(texture)
+                    .corner_radius(CornerRadius::same(10))
+                    .paint_at(ui, rect);
+            } else {
+                let painter = ui.painter();
+                let corner = CornerRadius::same(10);
+                painter.rect_filled(rect, corner, tokens.inset);
+                painter.rect_stroke(
+                    rect,
+                    corner,
+                    Stroke::new(1.0, tokens.border),
+                    StrokeKind::Inside,
+                );
+                if cover_size >= 80.0 {
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::MUSIC_NOTE,
+                        FontId::new(28.0, FontFamily::Name(PHOSPHOR_FONT_FAMILY.into())),
+                        tokens.quiet_text,
+                    );
+                }
+            }
+
+            let stats = match info.result.as_ref() {
+                Some(InfoResult::Stats(stats)) => Some(stats),
+                _ => None,
+            };
+            let played_count = stats.map(|s| s.play_count).unwrap_or(track.play_count);
+            let year = track
+                .year
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| EMPTY_VALUE.to_string());
+            let played = format!("played {}", format_played(played_count));
+            let bold = FontFamily::Name(GEIST_BOLD_FAMILY.into());
+            let proportional = FontFamily::Proportional;
+            let lines = [
+                (
+                    track.title.as_str(),
+                    22.0,
+                    bold.clone(),
+                    tokens.primary_text,
+                ),
+                (
+                    track.artist.as_str(),
+                    15.0,
+                    proportional.clone(),
+                    tokens.secondary_text,
+                ),
+                (
+                    track.album.as_str(),
+                    14.0,
+                    proportional.clone(),
+                    tokens.primary_text,
+                ),
+                (year.as_str(), 13.0, proportional.clone(), tokens.quiet_text),
+                (played.as_str(), 13.0, proportional, tokens.secondary_text),
+            ];
+
+            let mut lo = 0.5_f32;
+            let mut hi = 12.0_f32;
+            for _ in 0..10 {
+                let mid = (lo + hi) * 0.5;
+                if info_text_block_height(ui, &lines, text_w, mid, 4.0) <= content_h {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let scale = lo;
+
+            // Place the text block to the right of the cover.
+            let text_pos = egui::pos2(rect.right() + GAP, rect.top());
+            let mut text_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("info_tab_text")
+                    .max_rect(egui::Rect::from_min_size(
+                        text_pos,
+                        Vec2::new(text_w, content_h),
+                    ))
+                    .layout(Layout::top_down(Align::Min)),
             );
-            if cover_size >= 80.0 {
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    icons::MUSIC_NOTE,
-                    FontId::new(28.0, FontFamily::Name(PHOSPHOR_FONT_FAMILY.into())),
-                    tokens.quiet_text,
+            text_ui.set_max_width(text_w);
+            text_ui.spacing_mut().item_spacing.y = 4.0 * scale;
+            for (text, base_size, family, color) in &lines {
+                text_ui.add(
+                    Label::new(
+                        RichText::new(*text)
+                            .size(base_size * scale)
+                            .family(family.clone())
+                            .color(*color),
+                    )
+                    .wrap(),
                 );
             }
-        }
-
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add(
-                Label::new(
-                    RichText::new(&track.title)
-                        .size(22.0)
-                        .family(FontFamily::Name(GEIST_BOLD_FAMILY.into()))
-                        .color(tokens.primary_text),
-                )
-                .truncate(),
-            );
-            ui.add(
-                Label::new(
-                    RichText::new(&track.artist)
-                        .size(15.0)
-                        .color(tokens.secondary_text),
-                )
-                .truncate(),
-            );
-            ui.add(
-                Label::new(
-                    RichText::new(&track.album)
-                        .size(14.0)
-                        .color(tokens.primary_text),
-                )
-                .truncate(),
-            );
-            ui.add(
-                Label::new(
-                    RichText::new(
-                        track
-                            .year
-                            .map(|y| y.to_string())
-                            .unwrap_or_else(|| EMPTY_VALUE.to_string()),
-                    )
-                    .size(13.0)
-                    .color(tokens.quiet_text),
-                )
-                .truncate(),
-            );
         });
-    });
 }
 
 fn show_properties_tab(
