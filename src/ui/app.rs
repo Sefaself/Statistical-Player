@@ -19,6 +19,7 @@ use crate::library::query::{
 };
 use crate::library::store::{ScanProgress, sync_library};
 use crate::library::{LoaderEvent, load_folder, loader::is_supported_extension};
+use crate::platform::tray::{TrayEvent, TrayHandle, WakeReason, format_tray_tooltip};
 use crate::ui::control_bar::{ControlBarState, show_control_bar};
 use crate::ui::coverflow::{CoverflowState, show_coverflow};
 use crate::ui::debug_overlay::DebugOverlayState;
@@ -172,6 +173,32 @@ fn sync_window_title_theme(
     }
 }
 
+/// Action to take when the OS asks to close the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    Quit,
+    HideToTray,
+    Minimize,
+}
+
+/// Decides whether a close request exits, hides to the system tray, or minimizes.
+///
+/// Minimizing when no tray host is available guarantees the window is never left
+/// hidden and unreachable.
+pub fn resolve_close_action(
+    quitting: bool,
+    keep_playing_in_background: bool,
+    tray_available: bool,
+) -> CloseAction {
+    if quitting || !keep_playing_in_background {
+        CloseAction::Quit
+    } else if tray_available {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::Minimize
+    }
+}
+
 pub struct StatisticalPlayerApp {
     settings: Settings,
     settings_open: bool,
@@ -207,6 +234,11 @@ pub struct StatisticalPlayerApp {
     pending_coverflow_album_id: Option<i64>,
     last_reported_coverflow_album_id: Option<i64>,
     window_visible: Arc<AtomicBool>,
+    window_hidden: Arc<AtomicBool>,
+    quitting: bool,
+    tray: TrayHandle,
+    #[cfg(target_os = "linux")]
+    no_tray_notice_shown: bool,
 }
 
 impl StatisticalPlayerApp {
@@ -225,6 +257,28 @@ impl StatisticalPlayerApp {
         if let Some(session_path) = Session::default_path() {
             let _ = player.send(PlayerCommand::EnableSessionSaving(session_path));
         }
+
+        let window_hidden = Arc::new(AtomicBool::new(false));
+        let tray_ctx = cc.egui_ctx.clone();
+        let tray_wake: Arc<dyn Fn(WakeReason) + Send + Sync> = Arc::new(move |reason| {
+            match reason {
+                WakeReason::Event => {}
+                WakeReason::ShowWindow => {
+                    tray_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    tray_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    tray_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                WakeReason::Quit => {
+                    tray_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            tray_ctx.request_repaint();
+        });
+        let tray = TrayHandle::new(
+            player.command_sender(),
+            Arc::clone(&window_hidden),
+            tray_wake,
+        );
 
         let mut app = Self {
             settings,
@@ -261,6 +315,11 @@ impl StatisticalPlayerApp {
             pending_coverflow_album_id: None,
             last_reported_coverflow_album_id: None,
             window_visible: Arc::new(AtomicBool::new(true)),
+            window_hidden,
+            quitting: false,
+            tray,
+            #[cfg(target_os = "linux")]
+            no_tray_notice_shown: false,
         };
 
         app.start_library_scan(&cc.egui_ctx);
@@ -405,6 +464,21 @@ impl StatisticalPlayerApp {
 
         ui.separator();
         settings_section_title(ui, tokens, "playback");
+
+        let mut keep_playing = self.settings.keep_playing_in_background;
+        if settings_row(ui, tokens, "keep playing in the background", |ui| {
+            ui.scope(|ui| {
+                // Ensure the checkbox box has a visible border when not hovered.
+                ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                    egui::Stroke::new(1.0, tokens.border);
+                ui.add(egui::Checkbox::without_text(&mut keep_playing))
+                    .changed()
+            })
+            .inner
+        }) {
+            self.settings.keep_playing_in_background = keep_playing;
+            self.mark_settings_dirty();
+        }
 
         let mut follow = self.settings.follow_playing_track;
         if settings_row(ui, tokens, "follow playing track", |ui| {
@@ -647,6 +721,79 @@ impl StatisticalPlayerApp {
         self.loader_handle = Some(handle);
     }
 
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_main_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn handle_tray_and_close_events(&mut self, ctx: &egui::Context) {
+        while let Some(event) = self.tray.try_recv_event() {
+            match event {
+                TrayEvent::ToggleWindow => {
+                    if self.window_hidden.load(Ordering::Relaxed) {
+                        self.show_main_window(ctx);
+                    } else {
+                        self.hide_main_window(ctx);
+                    }
+                }
+                TrayEvent::Quit => {
+                    self.request_quit(ctx);
+                }
+            }
+        }
+
+        // Ctrl+Q (Windows/Linux) or Cmd+Q (macOS) always performs a real quit.
+        let quit_shortcut =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q));
+        if quit_shortcut {
+            self.request_quit(ctx);
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            match resolve_close_action(
+                self.quitting,
+                self.settings.keep_playing_in_background,
+                self.tray.is_available(),
+            ) {
+                CloseAction::Quit => {}
+                CloseAction::HideToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.hide_main_window(ctx);
+                }
+                CloseAction::Minimize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    #[cfg(target_os = "linux")]
+                    if !self.no_tray_notice_shown {
+                        self.no_tray_notice_shown = true;
+                        tracing::info!(
+                            "No system tray host detected on Linux; minimized instead of hiding"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        let tooltip = format_tray_tooltip(self.snapshot.current_track());
+        let is_playing = self.snapshot.state == crate::core::PlaybackState::Playing;
+        let visible = !self.window_hidden.load(Ordering::Relaxed);
+        self.tray.update(&tooltip, is_playing, visible);
+    }
+
     fn poll_background_events(&mut self, ctx: &egui::Context) {
         // 1. Poll native folder picker result
         if let Some(ref rx) = self.folder_pick_rx
@@ -780,8 +927,11 @@ impl eframe::App for StatisticalPlayerApp {
                 viewport.inner_rect.map(|r| r.size()),
             )
         });
-        let is_visible = !is_minimized;
+        let is_hidden = self.window_hidden.load(Ordering::Relaxed);
+        let is_visible = !is_minimized && !is_hidden;
         self.window_visible.store(is_visible, Ordering::Relaxed);
+
+        self.handle_tray_and_close_events(ui.ctx());
 
         if is_visible {
             let expanded = is_maximized || is_fullscreen;
@@ -830,6 +980,7 @@ impl eframe::App for StatisticalPlayerApp {
         if latest.version != self.snapshot.version {
             self.snapshot = latest;
         }
+        self.sync_tray();
 
         let current_theme = ui.ctx().theme();
         sync_window_title_theme(
@@ -1205,5 +1356,21 @@ mod tests {
             assert_eq!(selected_stroke, tokens.accent);
             assert_ne!(selected_fill, fill);
         }
+    }
+
+    #[test]
+    fn close_action_hides_minimizes_or_quits_safely() {
+        assert_eq!(resolve_close_action(true, true, true), CloseAction::Quit);
+        assert_eq!(resolve_close_action(true, false, false), CloseAction::Quit);
+        assert_eq!(resolve_close_action(false, false, true), CloseAction::Quit);
+        assert_eq!(
+            resolve_close_action(false, true, true),
+            CloseAction::HideToTray
+        );
+        // Without a tray host (Linux without watcher or macOS without Dock reopen), minimize.
+        assert_eq!(
+            resolve_close_action(false, true, false),
+            CloseAction::Minimize
+        );
     }
 }
