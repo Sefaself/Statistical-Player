@@ -17,7 +17,7 @@ use egui::{
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::core::{PlaybackState, PlayerSnapshot, Settings, TrackItem};
-use crate::library::art::load_track_cover_rgba;
+use crate::library::art::load_track_cover_full_rgba;
 use crate::library::db::open_default_db;
 use crate::library::query::{TrackInfoStats, load_track_info_stats};
 use crate::ui::control_bar::format_track_line;
@@ -130,7 +130,7 @@ fn system_time_ms(time: SystemTime) -> Option<i64> {
 /// Loads the track's embedded cover, falling back to the cached album cover.
 fn load_cover_image(track_path: &Path, cover_key: Option<&str>) -> Option<ColorImage> {
     let cache_dir = Settings::cache_dir()?;
-    let (width, height, rgba) = load_track_cover_rgba(track_path, &cache_dir).or_else(|| {
+    let (width, height, rgba) = load_track_cover_full_rgba(track_path).or_else(|| {
         let key = cover_key?;
         let img = image::open(cache_dir.join("art").join(format!("{key}.jpg"))).ok()?;
         let rgba = img.to_rgba8();

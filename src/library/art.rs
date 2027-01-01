@@ -118,6 +118,22 @@ pub fn load_track_cover_rgba(track_path: &Path, cache_dir: &Path) -> Option<(u32
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
+/// Returns the RGBA bytes and dimensions of the track's cover art at its native
+/// resolution (no resize), used by the info tab. Prefers embedded art, then a
+/// folder cover image. Returns `None` when no full-size cover can be decoded.
+pub fn load_track_cover_full_rgba(track_path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let album_dir = track_path.parent().unwrap_or_else(|| Path::new(""));
+    let source = choose_cover(album_dir, Some(track_path), &find_folder_covers(album_dir));
+    let bytes = match source {
+        CoverSource::Embedded(bytes) => bytes,
+        CoverSource::File(path) => fs::read(&path).ok()?,
+        CoverSource::Placeholder => return None,
+    };
+    let img = decode_cover_image(&bytes)?;
+    let rgba = img.to_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
 /// Returns the RGBA pixels of the track's own embedded cover art, square-resized
 /// for tint extraction. Reuses a cached thumbnail with the same image hash when
 /// available, otherwise decodes the embedded picture in memory. Returns `None`
@@ -408,6 +424,20 @@ mod tests {
 
         let decoded = ImageReader::open(&out_path).unwrap().decode().unwrap();
         assert_eq!((decoded.width(), decoded.height()), (384, 384));
+    }
+
+    #[test]
+    fn full_cover_keeps_native_resolution() {
+        let dir = TestDir::new("full_cover");
+        let album_dir = dir.path.join("album");
+        fs::create_dir_all(&album_dir).unwrap();
+        write_png(&album_dir.join("cover.png"), 800, 600, [10, 120, 220]);
+        let track_path = album_dir.join("01.flac");
+        fs::copy("tests/fixtures/flac_16bit.flac", &track_path).unwrap();
+
+        let (width, height, rgba) = load_track_cover_full_rgba(&track_path).unwrap();
+        assert_eq!((width, height), (800, 600));
+        assert_eq!(rgba.len(), (800 * 600 * 4) as usize);
     }
 
     #[test]
