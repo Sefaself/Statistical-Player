@@ -1,26 +1,29 @@
 //! Center tabs block: pill tab strip and active tab content.
 //!
-//! Only the info tab exists for now. Its playback statistics are read from
-//! SQLite on a background worker thread when the shown track or its play count
-//! changes, never on the UI thread.
+//! The `info` tab shows the current track's cover and basic metadata. The
+//! `properties` tab shows the full field list, including playback statistics
+//! read from SQLite and file metadata on a background worker thread, never on
+//! the UI thread, and only when the shown track or its play count changes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{
-    Align, CornerRadius, FontFamily, FontId, Label, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    Align, Align2, ColorImage, CornerRadius, FontFamily, FontId, Label, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::core::{PlaybackState, PlayerSnapshot, TrackItem};
+use crate::core::{PlaybackState, PlayerSnapshot, Settings, TrackItem};
+use crate::library::art::load_track_cover_rgba;
 use crate::library::db::open_default_db;
 use crate::library::query::{TrackInfoStats, load_track_info_stats};
 use crate::ui::control_bar::format_track_line;
-use crate::ui::fonts::GEIST_BOLD_FAMILY;
+use crate::ui::fonts::{GEIST_BOLD_FAMILY, PHOSPHOR_FONT_FAMILY};
+use crate::ui::icons;
 use crate::ui::theme::ThemeTokens;
 
-const TAB_LABEL: &str = "info";
 const TAB_HEIGHT: f32 = 32.0;
 const TAB_FONT_SIZE: f32 = 13.0;
 const TAB_PADDING_X: f32 = 16.0;
@@ -32,9 +35,33 @@ const LABEL_FONT_SIZE: f32 = 12.0;
 const VALUE_FONT_SIZE: f32 = 13.0;
 const EMPTY_VALUE: &str = "—";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Info,
+    Properties,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Info => "info",
+            Tab::Properties => "properties",
+        }
+    }
+
+    fn id_salt(self) -> &'static str {
+        match self {
+            Tab::Info => "info_tab_scroll",
+            Tab::Properties => "properties_tab_scroll",
+        }
+    }
+}
+
 /// Persistent state for the tabs block.
 #[derive(Default)]
 pub struct TabsState {
+    active: Tab,
     info: InfoState,
 }
 
@@ -73,11 +100,14 @@ enum InfoResult {
 struct InfoRequest {
     generation: u64,
     path: PathBuf,
+    cover_key: Option<String>,
+    want_cover: bool,
 }
 
 struct InfoResponse {
     generation: u64,
     result: InfoResult,
+    cover: Option<ColorImage>,
 }
 
 #[derive(Default)]
@@ -85,8 +115,30 @@ struct InfoState {
     key: Option<InfoKey>,
     generation: u64,
     result: Option<InfoResult>,
+    cover_texture: Option<TextureHandle>,
     req_tx: Option<Sender<InfoRequest>>,
     res_rx: Option<Receiver<InfoResponse>>,
+}
+
+fn system_time_ms(time: SystemTime) -> Option<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+/// Loads the track's embedded cover, falling back to the cached album cover.
+fn load_cover_image(track_path: &Path, cover_key: Option<&str>) -> Option<ColorImage> {
+    let cache_dir = Settings::cache_dir()?;
+    let (width, height, rgba) = load_track_cover_rgba(track_path, &cache_dir).or_else(|| {
+        let key = cover_key?;
+        let img = image::open(cache_dir.join("art").join(format!("{key}.jpg"))).ok()?;
+        let rgba = img.to_rgba8();
+        Some((rgba.width(), rgba.height(), rgba.into_raw()))
+    })?;
+    Some(ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        &rgba,
+    ))
 }
 
 impl InfoState {
@@ -108,11 +160,21 @@ impl InfoState {
                 while let Ok(req) = req_rx.recv() {
                     let result = match conn.as_ref() {
                         Some(conn) => match load_track_info_stats(conn, &req.path) {
-                            Ok(Some(stats)) => InfoResult::Stats(stats),
+                            Ok(Some(mut stats)) => {
+                                if let Ok(meta) = std::fs::metadata(&req.path) {
+                                    stats.file_size = meta.len();
+                                    if let Some(ms) = meta.modified().ok().and_then(system_time_ms)
+                                    {
+                                        stats.modified_ms = ms;
+                                    }
+                                    stats.created_ms = meta.created().ok().and_then(system_time_ms);
+                                }
+                                InfoResult::Stats(stats)
+                            }
                             Ok(None) => InfoResult::NotInLibrary,
                             Err(err) => {
                                 tracing::warn!(
-                                    "Info tab failed to read stats for {}: {err}",
+                                    "Properties tab failed to read stats for {}: {err}",
                                     req.path.display()
                                 );
                                 InfoResult::Unavailable
@@ -120,10 +182,16 @@ impl InfoState {
                         },
                         None => InfoResult::Unavailable,
                     };
+                    let cover = if req.want_cover {
+                        load_cover_image(&req.path, req.cover_key.as_deref())
+                    } else {
+                        None
+                    };
                     if res_tx
                         .send(InfoResponse {
                             generation: req.generation,
                             result,
+                            cover,
                         })
                         .is_err()
                     {
@@ -140,14 +208,23 @@ impl InfoState {
 
     /// Requests fresh stats only when the shown track or its play count changed.
     fn sync(&mut self, snapshot: &PlayerSnapshot, ctx: &egui::Context) {
-        let new_key = info_track(snapshot).map(|track| InfoKey {
+        let track = info_track(snapshot);
+        let new_key = track.map(|track| InfoKey {
             path: track.path.clone(),
             play_count: track.play_count,
         });
         if self.key != new_key {
+            let path_changed = match (&self.key, &new_key) {
+                (Some(old), Some(new)) => old.path != new.path,
+                (None, Some(_)) | (Some(_), None) => true,
+                (None, None) => false,
+            };
             self.key = new_key;
             self.generation = self.generation.wrapping_add(1);
             self.result = None;
+            if path_changed {
+                self.cover_texture = None;
+            }
             if let Some(key) = self.key.clone() {
                 if self.req_tx.is_none() {
                     self.spawn_worker(ctx);
@@ -155,6 +232,8 @@ impl InfoState {
                 let request = InfoRequest {
                     generation: self.generation,
                     path: key.path,
+                    cover_key: track.and_then(|t| t.cover_key.clone()),
+                    want_cover: path_changed,
                 };
                 let sent = self
                     .req_tx
@@ -169,6 +248,13 @@ impl InfoState {
         if let Some(rx) = self.res_rx.take() {
             while let Ok(resp) = rx.try_recv() {
                 if resp.generation == self.generation {
+                    if let Some(image) = resp.cover {
+                        self.cover_texture = Some(ctx.load_texture(
+                            format!("info_cover_{}", self.generation),
+                            image,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
                     self.result = Some(resp.result);
                 }
             }
@@ -242,7 +328,24 @@ fn format_optional_timestamp(ms: Option<i64>) -> String {
         .unwrap_or_else(|| EMPTY_VALUE.to_string())
 }
 
-/// Renders the whole center tabs block: pill tab group and info pane.
+/// Formats a byte count such as `512 bytes`, `24.5 KB` or `34.5 MB`.
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else if value < GB {
+        format!("{:.1} MB", value / MB)
+    } else {
+        format!("{:.2} GB", value / GB)
+    }
+}
+
+/// Renders the whole center tabs block: pill tab group and active pane.
 pub fn show_tabs_block(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
@@ -251,7 +354,7 @@ pub fn show_tabs_block(
 ) {
     state.info.sync(snapshot, ui.ctx());
 
-    // Pill tab group. Only the info tab exists; no dead tabs are shown.
+    // Pill tab group: info first, then properties. No dead tabs are shown.
     egui::Frame::new()
         .fill(tokens.inset)
         .corner_radius(CornerRadius::same(TAB_GROUP_RADIUS))
@@ -259,25 +362,39 @@ pub fn show_tabs_block(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let font = FontId::new(TAB_FONT_SIZE, FontFamily::Name(GEIST_BOLD_FAMILY.into()));
-                let galley =
-                    ui.painter()
-                        .layout_no_wrap(TAB_LABEL.to_string(), font, tokens.primary_text);
-                let size = Vec2::new(galley.size().x + TAB_PADDING_X * 2.0, TAB_HEIGHT);
-                let (rect, _resp) = ui.allocate_exact_size(size, Sense::hover());
                 let radius = CornerRadius::same((TAB_HEIGHT * 0.5) as u8);
-                ui.painter().rect_filled(rect, radius, tokens.raised);
-                ui.painter().rect_stroke(
-                    rect,
-                    radius,
-                    Stroke::new(1.0, tokens.border),
-                    StrokeKind::Inside,
-                );
-                ui.painter().galley(
-                    rect.center() - galley.size() * 0.5,
-                    galley,
-                    tokens.primary_text,
-                );
+                for tab in [Tab::Info, Tab::Properties] {
+                    let selected = state.active == tab;
+                    let text_color = if selected {
+                        tokens.primary_text
+                    } else {
+                        tokens.quiet_text
+                    };
+                    let font =
+                        FontId::new(TAB_FONT_SIZE, FontFamily::Name(GEIST_BOLD_FAMILY.into()));
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(tab.label().to_string(), font, text_color);
+                    let size = Vec2::new(galley.size().x + TAB_PADDING_X * 2.0, TAB_HEIGHT);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    if resp.clicked() {
+                        state.active = tab;
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if selected {
+                        ui.painter().rect_filled(rect, radius, tokens.raised);
+                        ui.painter().rect_stroke(
+                            rect,
+                            radius,
+                            Stroke::new(1.0, tokens.border),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter()
+                        .galley(rect.center() - galley.size() * 0.5, galley, text_color);
+                }
             });
         });
 
@@ -298,17 +415,111 @@ pub fn show_tabs_block(
             ui.set_min_width(ui.available_width());
             if pane_h > 0.0 {
                 ScrollArea::vertical()
-                    .id_salt("info_tab_scroll")
+                    .id_salt(state.active.id_salt())
                     .max_height(pane_h)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        show_info_contents(ui, snapshot, &state.info, tokens);
+                    .show(ui, |ui| match state.active {
+                        Tab::Info => show_info_tab(ui, snapshot, &state.info, pane_h, tokens),
+                        Tab::Properties => show_properties_tab(ui, snapshot, &state.info, tokens),
                     });
             }
         });
 }
 
-fn show_info_contents(
+fn show_info_tab(
+    ui: &mut Ui,
+    snapshot: &PlayerSnapshot,
+    info: &InfoState,
+    pane_h: f32,
+    tokens: ThemeTokens,
+) {
+    let Some(track) = info_track(snapshot) else {
+        ui.label(
+            RichText::new("nothing playing")
+                .size(VALUE_FONT_SIZE)
+                .color(tokens.quiet_text),
+        );
+        return;
+    };
+
+    let avail_w = ui.available_width();
+    let cover_size = (pane_h - 4.0)
+        .clamp(64.0, 200.0)
+        .min((avail_w * 0.45).max(32.0));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(cover_size), Sense::hover());
+        if let Some(texture) = &info.cover_texture {
+            egui::Image::new(texture)
+                .corner_radius(CornerRadius::same(10))
+                .paint_at(ui, rect);
+        } else {
+            let painter = ui.painter();
+            let corner = CornerRadius::same(10);
+            painter.rect_filled(rect, corner, tokens.inset);
+            painter.rect_stroke(
+                rect,
+                corner,
+                Stroke::new(1.0, tokens.border),
+                StrokeKind::Inside,
+            );
+            if cover_size >= 80.0 {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    icons::MUSIC_NOTE,
+                    FontId::new(28.0, FontFamily::Name(PHOSPHOR_FONT_FAMILY.into())),
+                    tokens.quiet_text,
+                );
+            }
+        }
+
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add(
+                Label::new(
+                    RichText::new(&track.title)
+                        .size(22.0)
+                        .family(FontFamily::Name(GEIST_BOLD_FAMILY.into()))
+                        .color(tokens.primary_text),
+                )
+                .truncate(),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(&track.artist)
+                        .size(15.0)
+                        .color(tokens.secondary_text),
+                )
+                .truncate(),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(&track.album)
+                        .size(14.0)
+                        .color(tokens.primary_text),
+                )
+                .truncate(),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        track
+                            .year
+                            .map(|y| y.to_string())
+                            .unwrap_or_else(|| EMPTY_VALUE.to_string()),
+                    )
+                    .size(13.0)
+                    .color(tokens.quiet_text),
+                )
+                .truncate(),
+            );
+        });
+    });
+}
+
+fn show_properties_tab(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
     info: &InfoState,
@@ -347,6 +558,28 @@ fn show_info_contents(
     );
     info_row(ui, tokens, "format", &format_details(track));
     info_row(ui, tokens, "path", &track.path.display().to_string());
+    info_row(
+        ui,
+        tokens,
+        "size",
+        &stats
+            .map(|s| format_file_size(s.file_size))
+            .unwrap_or_else(|| EMPTY_VALUE.to_string()),
+    );
+    info_row(
+        ui,
+        tokens,
+        "modified",
+        &stats
+            .map(|s| format_local_timestamp(s.modified_ms))
+            .unwrap_or_else(|| EMPTY_VALUE.to_string()),
+    );
+    info_row(
+        ui,
+        tokens,
+        "created",
+        &format_optional_timestamp(stats.and_then(|s| s.created_ms)),
+    );
     info_row(
         ui,
         tokens,
@@ -520,5 +753,13 @@ mod tests {
         assert_eq!(format_played(0), "0 times");
         assert_eq!(format_played(1), "1 time");
         assert_eq!(format_played(4), "4 times");
+    }
+
+    #[test]
+    fn file_size_formats_human_readable_units() {
+        assert_eq!(format_file_size(512), "512 bytes");
+        assert_eq!(format_file_size(1536), "1.5 KB");
+        assert_eq!(format_file_size(36_216_832), "34.5 MB");
+        assert_eq!(format_file_size(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

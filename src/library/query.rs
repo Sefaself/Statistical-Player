@@ -238,6 +238,11 @@ pub struct TrackInfoStats {
     pub first_played_ms: Option<i64>,
     pub last_played_ms: Option<i64>,
     pub added_at_ms: i64,
+    pub file_size: u64,
+    /// File modification time from the library database, used as a fallback.
+    pub modified_ms: i64,
+    /// Filesystem creation time when the OS provides it; filled by the UI worker.
+    pub created_ms: Option<i64>,
 }
 
 /// Loads statistics and the `added_at` date for the track at `path`.
@@ -252,7 +257,8 @@ pub fn load_track_info_stats(
         return Ok(None);
     };
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(ts.play_count, 0), ts.first_played, ts.last_played, t.added_at
+        "SELECT COALESCE(ts.play_count, 0), ts.first_played, ts.last_played, t.added_at,
+                t.file_size, t.mtime_ms
          FROM tracks t
          LEFT JOIN track_stats ts ON ts.track_id = t.id
          WHERE t.path = ?1",
@@ -262,11 +268,15 @@ pub fn load_track_info_stats(
         return Ok(None);
     };
     let play_count: i64 = row.get(0)?;
+    let file_size: i64 = row.get(4)?;
     Ok(Some(TrackInfoStats {
         play_count: play_count.max(0) as u32,
         first_played_ms: row.get(1)?,
         last_played_ms: row.get(2)?,
         added_at_ms: row.get(3)?,
+        file_size: file_size.max(0) as u64,
+        modified_ms: row.get(5)?,
+        created_ms: None,
     }))
 }
 
@@ -724,6 +734,9 @@ mod tests {
                 first_played_ms: Some(1710000000000),
                 last_played_ms: Some(1720000000000),
                 added_at_ms: 1700000000000,
+                file_size: 100,
+                modified_ms: 1,
+                created_ms: None,
             }
         );
 
@@ -744,6 +757,9 @@ mod tests {
         assert_eq!(unplayed.first_played_ms, None);
         assert_eq!(unplayed.last_played_ms, None);
         assert_eq!(unplayed.added_at_ms, 1700000001000);
+        assert_eq!(unplayed.file_size, 100);
+        assert_eq!(unplayed.modified_ms, 1);
+        assert_eq!(unplayed.created_ms, None);
 
         assert_eq!(
             load_track_info_stats(&conn, Path::new("/music/album/unknown.flac")).unwrap(),
