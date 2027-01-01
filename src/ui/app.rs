@@ -237,6 +237,8 @@ pub struct StatisticalPlayerApp {
     window_hidden: Arc<AtomicBool>,
     quitting: bool,
     tray: TrayHandle,
+    /// macOS: a Dock click can bring the hidden window back. Always false elsewhere.
+    dock_reopen: bool,
     #[cfg(target_os = "linux")]
     no_tray_notice_shown: bool,
 }
@@ -274,6 +276,18 @@ impl StatisticalPlayerApp {
             }
             tray_ctx.request_repaint();
         });
+        #[cfg(target_os = "macos")]
+        let dock_reopen = {
+            let wake = Arc::clone(&tray_wake);
+            let hidden = Arc::clone(&window_hidden);
+            crate::platform::macos::install_dock_reopen(Box::new(move || {
+                hidden.store(false, Ordering::Relaxed);
+                wake(WakeReason::ShowWindow);
+            }))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let dock_reopen = false;
+
         let tray = TrayHandle::new(
             player.command_sender(),
             Arc::clone(&window_hidden),
@@ -318,6 +332,7 @@ impl StatisticalPlayerApp {
             window_hidden,
             quitting: false,
             tray,
+            dock_reopen,
             #[cfg(target_os = "linux")]
             no_tray_notice_shown: false,
         };
@@ -761,11 +776,18 @@ impl StatisticalPlayerApp {
             self.request_quit(ctx);
         }
 
+        // Cmd+W closes the window on macOS, the same as the red button.
+        if cfg!(target_os = "macos")
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
             match resolve_close_action(
                 self.quitting,
                 self.settings.keep_playing_in_background,
-                self.tray.is_available(),
+                self.tray.is_available() || self.dock_reopen,
             ) {
                 CloseAction::Quit => {}
                 CloseAction::HideToTray => {

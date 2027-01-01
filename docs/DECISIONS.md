@@ -71,3 +71,11 @@ This file records key technical choices, library additions, and justifications a
 
 
 
+
+## 2027-01-01: macOS close hides the window
+
+Closing the window hides it and the app keeps running; a Dock click shows it again.
+winit does not report the Dock click and panics if its app delegate is replaced, so
+`src/platform/macos.rs` adds `applicationShouldHandleReopen:` to winit's delegate with
+`class_addMethod`. This needs `unsafe`, allowed in that one file only. Adds `objc2` 0.5
+(already used by winit). Check this after every winit or eframe upgrade.

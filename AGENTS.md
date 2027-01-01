@@ -22,7 +22,7 @@ CLAUDE.md before changing anything. Work only on what you were asked to do.
 - NEVER allocate, lock, log or do I/O inside the audio callback. Do not edit src/audio/ at all
   unless the task says so.
 - Never modify the owner's music files.
-- No unsafe code.
+- No unsafe code, except `src/platform/macos.rs` (see docs/DECISIONS.md).
 - No new dependency without a note in docs/DECISIONS.md. Verify crate APIs against docs.rs for
   the exact version in Cargo.lock; do not rely on memory (egui 0.37, lofty 0.25 changed things).
 - The UI must not repaint every frame: repaint only on snapshot change or while the user interacts.
