@@ -6,7 +6,7 @@ use crate::core::{Session, TrackItem};
 use crate::library::loader::read_track_tags;
 use rusqlite::{Connection, params_from_iter};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -229,6 +229,45 @@ fn row_to_track_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackItem> {
         bitrate_kbps: row.get(14)?,
         cover_key: row.get(15)?,
     })
+}
+
+/// Playback statistics and library dates for one track, shown in the info tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackInfoStats {
+    pub play_count: u32,
+    pub first_played_ms: Option<i64>,
+    pub last_played_ms: Option<i64>,
+    pub added_at_ms: i64,
+}
+
+/// Loads statistics and the `added_at` date for the track at `path`.
+///
+/// Returns `Ok(None)` when the path is not in the library database (for
+/// example a folder opened directly without adding it to the library).
+pub fn load_track_info_stats(
+    conn: &Connection,
+    path: &Path,
+) -> rusqlite::Result<Option<TrackInfoStats>> {
+    let Some(path_str) = path.to_str() else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(ts.play_count, 0), ts.first_played, ts.last_played, t.added_at
+         FROM tracks t
+         LEFT JOIN track_stats ts ON ts.track_id = t.id
+         WHERE t.path = ?1",
+    )?;
+    let mut rows = stmt.query([path_str])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let play_count: i64 = row.get(0)?;
+    Ok(Some(TrackInfoStats {
+        play_count: play_count.max(0) as u32,
+        first_played_ms: row.get(1)?,
+        last_played_ms: row.get(2)?,
+        added_at_ms: row.get(3)?,
+    }))
 }
 
 /// Result of resolving a saved [`Session`] into playable `TrackItem`s.
@@ -641,6 +680,74 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "batched DB lookup for 2,670 tracks took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn info_stats_include_play_dates_and_added_at() {
+        let dir = TestDir::new("info_stats");
+        let conn = open_db(&dir.path).unwrap();
+        conn.execute("INSERT INTO roots (path) VALUES ('/music')", [])
+            .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO albums (root_id, path, title, track_count, duration_ms, added_at)
+             VALUES (?1, '/music/album', 'Album', 1, 1000, 0)",
+            params![root_id],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO tracks (
+                album_id, album_index, path, file_size, mtime_ms,
+                title, artist, duration_ms, codec, sample_rate, channels, added_at
+             ) VALUES (?1, 0, '/music/album/01.flac', 100, 1,
+                       'Song', 'Artist', 1000, 'FLAC', 44100, 2, 1700000000000)",
+            params![album_id],
+        )
+        .unwrap();
+        let track_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO track_stats (track_id, play_count, first_played, last_played, imported_base)
+             VALUES (?1, 3, 1710000000000, 1720000000000, 0)",
+            params![track_id],
+        )
+        .unwrap();
+
+        let stats = load_track_info_stats(&conn, Path::new("/music/album/01.flac"))
+            .unwrap()
+            .expect("track row should exist");
+        assert_eq!(
+            stats,
+            TrackInfoStats {
+                play_count: 3,
+                first_played_ms: Some(1710000000000),
+                last_played_ms: Some(1720000000000),
+                added_at_ms: 1700000000000,
+            }
+        );
+
+        // A library track with no stats row still reports its added date.
+        conn.execute(
+            "INSERT INTO tracks (
+                album_id, album_index, path, file_size, mtime_ms,
+                title, artist, duration_ms, codec, sample_rate, channels, added_at
+             ) VALUES (?1, 1, '/music/album/02.flac', 100, 1,
+                       'Song 2', 'Artist', 1000, 'FLAC', 44100, 2, 1700000001000)",
+            params![album_id],
+        )
+        .unwrap();
+        let unplayed = load_track_info_stats(&conn, Path::new("/music/album/02.flac"))
+            .unwrap()
+            .expect("unplayed track should exist");
+        assert_eq!(unplayed.play_count, 0);
+        assert_eq!(unplayed.first_played_ms, None);
+        assert_eq!(unplayed.last_played_ms, None);
+        assert_eq!(unplayed.added_at_ms, 1700000001000);
+
+        assert_eq!(
+            load_track_info_stats(&conn, Path::new("/music/album/unknown.flac")).unwrap(),
+            None
         );
     }
 
