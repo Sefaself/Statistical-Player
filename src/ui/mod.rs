@@ -9,6 +9,7 @@ pub mod frame_clock;
 pub mod icons;
 pub mod playback_clock;
 pub mod queue_table;
+pub mod tabs;
 pub mod theme;
 pub mod vu;
 pub mod waveform_bar;

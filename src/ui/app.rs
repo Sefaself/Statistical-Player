@@ -26,6 +26,7 @@ use crate::ui::fonts::GEIST_BOLD_FAMILY;
 use crate::ui::frame_clock::FrameClock;
 use crate::ui::icons;
 use crate::ui::queue_table::{QueueTableState, show_queue_table};
+use crate::ui::tabs::{TabsState, show_tabs_block};
 use crate::ui::theme::{ThemeTokens, apply_theme_preference, configure_theming, system_theme_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +192,7 @@ pub struct StatisticalPlayerApp {
     display_core_queue: bool,
     queue_generation: u64,
     queue_table: QueueTableState,
+    tabs: TabsState,
     folder_pick_rx: Option<Receiver<Option<PathBuf>>>,
     folder_pick_mode: Option<FolderPickMode>,
     loader_rx: Option<Receiver<LoaderEvent>>,
@@ -244,6 +246,7 @@ impl StatisticalPlayerApp {
             display_core_queue: false,
             queue_generation: 0,
             queue_table: QueueTableState::default(),
+            tabs: TabsState::new(),
             folder_pick_rx: None,
             folder_pick_mode: None,
             loader_rx: None,
@@ -1100,15 +1103,21 @@ impl eframe::App for StatisticalPlayerApp {
                         self.sync_ui_session();
                     }
 
-                    // Reserved bottom-right block for future elements
+                    // Bottom-right block: pill tab group and active tab content
                     let remaining_h = right_ui.available_height().max(0.0);
                     if remaining_h > 0.0 {
-                        block_frame(tokens).show(&mut right_ui, |ui| {
-                            ui.set_min_size(egui::vec2(
-                                ui.available_width(),
-                                (remaining_h - 22.0).max(0.0),
-                            ));
-                        });
+                        egui::Frame::new()
+                            .fill(tokens.panel)
+                            .stroke(egui::Stroke::new(1.0, tokens.border))
+                            .corner_radius(egui::CornerRadius::same(ThemeTokens::OUTER_RADIUS))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(&mut right_ui, |ui| {
+                                ui.set_min_size(egui::vec2(
+                                    ui.available_width(),
+                                    (remaining_h - 14.0).max(0.0),
+                                ));
+                                show_tabs_block(ui, &self.snapshot, &mut self.tabs, tokens);
+                            });
                     }
                 }
 
