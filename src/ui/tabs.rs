@@ -127,6 +127,9 @@ fn system_time_ms(time: SystemTime) -> Option<i64> {
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
 }
 
+/// Longest side of the info tab cover texture.
+const MAX_INFO_COVER_PX: u32 = 1024;
+
 /// Loads the track's embedded cover, falling back to the cached album cover.
 fn load_cover_image(track_path: &Path, cover_key: Option<&str>) -> Option<ColorImage> {
     let cache_dir = Settings::cache_dir()?;
@@ -136,9 +139,16 @@ fn load_cover_image(track_path: &Path, cover_key: Option<&str>) -> Option<ColorI
         let rgba = img.to_rgba8();
         Some((rgba.width(), rgba.height(), rgba.into_raw()))
     })?;
+    let mut img = image::RgbaImage::from_raw(width, height, rgba)?;
+    // Large scans (3000 px and up) cost tens of MB each and are never shown that big.
+    if width.max(height) > MAX_INFO_COVER_PX {
+        img = image::DynamicImage::ImageRgba8(img)
+            .thumbnail(MAX_INFO_COVER_PX, MAX_INFO_COVER_PX)
+            .into_rgba8();
+    }
     Some(ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        &rgba,
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
     ))
 }
 
